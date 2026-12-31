@@ -19,6 +19,11 @@ The first time it opens, macOS asks you to allow Coalesce under
 what lets any app move and resize other apps' windows. Coalesce starts working
 the moment you switch it on, and that is the only thing it ever asks.
 
+If you download `Coalesce-mac.zip` from the releases page in a browser
+instead, drag Coalesce into Applications before opening it. Opened straight
+from Downloads it runs from a temporary copy, where it can neither open at
+login nor update itself, and it says so.
+
 **Windows** (10 or 11). Paste this into PowerShell:
 
 ```powershell

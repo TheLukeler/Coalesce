@@ -589,6 +589,23 @@ fn request_permission() {
 /// macOS opens it at login.
 fn greet() {
     let Some(mtm) = MainThreadMarker::new() else { return };
+    // Opened straight from a download, macOS runs the app from a hidden
+    // read-only copy. It works, but from there it can neither open at login
+    // nor update itself, and nothing would ever say so.
+    if install::bundle_path().is_some_and(|b| install::is_translocated(&b)) {
+        let choice = alert(
+            mtm,
+            "Move Coalesce to your Applications folder",
+            "macOS is running Coalesce from a temporary copy, because it was opened straight from where it was \
+             downloaded. From there it cannot open when you log in or keep itself up to date.\n\n\
+             Quit, drag Coalesce into your Applications folder, and open it from there.",
+            &["Quit", "Not Now"],
+        );
+        if choice == 0 {
+            NSApplication::sharedApplication(mtm).terminate(None);
+            return;
+        }
+    }
     if ax::trusted(false) {
         return;
     }
@@ -708,7 +725,7 @@ pub fn run() -> i32 {
     with_app(|app| app.open_at_login_by_default());
     if let Some(bundle) = install::bundle_path() {
         if install::is_translocated(&bundle) {
-            crate::log!("running from a temporary location; move Coalesce to Applications so it can update");
+            crate::log!("running from a temporary location; it must be moved to Applications to open at login or update");
         }
     }
 

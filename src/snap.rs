@@ -38,7 +38,7 @@ impl SnapParams {
             min_overlap: 48.0 * scale,
             min_overlap_frac: 0.3,
             gap: (gap * scale).round(),
-            glow_range: 110.0 * scale,
+            glow_range: 130.0 * scale,
         }
     }
 }

@@ -1,8 +1,8 @@
 # Coalesce
 
 Drag a window up against another one and let go. It snaps on, resizes to fit,
-and the two become a group that moves, resizes and minimizes as one. For
-macOS and Windows.
+and the two become a group that moves, resizes and minimizes as one, held in
+a frame of liquid glass. For macOS and Windows.
 
 Inspired by a window-management concept video by designer David Oti.
 
@@ -41,17 +41,27 @@ Start menu entry, and lives in the notification area by the clock.
 | Drag a wide window along a whole side of a group | It runs the full length of that side |
 | Drag the edge between two grouped windows | Both sides resize together |
 | Drag any window in a group | The whole group moves |
-| Hold **Alt** (Windows) or **Option** (Mac) while dragging | That one window comes out of its group |
+| Hold **Alt** (Windows) or **Option** (Mac) and drag a window in a group | That one window pulls away, still held by the liquid. Let go and it springs back; pull further and it tears free. It will not rejoin that group until you have let go of it |
 | Hold **Shift** while dragging | No snapping this time |
 | Minimize a window in a group | The rest of the group goes with it |
 | Click a window in a group | The whole group comes forward |
 
-As a window nears another, a liquid outline reaches between them and a faint
-shape shows where it will land.
+### The glass
+
+As a window nears another, a band of tinted glass grows round both and the
+two facing edges swell toward each other. Close enough to snap, they join in
+a bridge, and a faint sheet shows where the window will land. Let go and the
+liquid spreads along the new seam. A group keeps a frame of the same glass
+round it and between its windows for as long as it stays a group, so you can
+always see what belongs together.
+
+The glass is see-through and tinted, with a bright rim. It does not blur
+what is behind it.
 
 The menu (menu bar on Mac, tray icon on Windows) has switches for snapping,
-the outline, animation, minimizing together and coming forward together, plus
-**Ungroup all windows**, start at login, and the log file.
+the glass, keeping a frame round groups, animation, minimizing together and
+coming forward together, plus **Ungroup all windows**, start at login, and
+the log file.
 
 ## Updates
 
@@ -63,8 +73,14 @@ swaps itself, and restarts. There is nothing to click.
 
 - Windows that open and minimize still use the system's own animations.
   Neither macOS nor Windows lets another app replace those.
-- The outline is drawn on a see-through layer above your windows, so it can
-  trail a fast drag by a frame.
+- The glass is drawn by Coalesce on see-through layers of its own, while
+  each window is drawn by its own app, so the two can part company by a frame
+  or so when things move fast. A group's frame fades while you drag the group
+  quickly and comes back as you slow down.
+- A group's frame sits just above that group's windows, so anything in front
+  of the group is in front of its frame too. On a Mac that turns out not to
+  allow that ordering, the frame floats instead and only shows while its
+  group is in front (the log says so if it happens).
 - Full-screen and maximized windows are left alone, and so are windows that
   cannot be resized.
 - On Windows, apps running as administrator cannot be moved by a normal app.
@@ -76,9 +92,12 @@ swaps itself, and restarts. There is nothing to click.
 One Rust codebase. `src/engine.rs`, `src/layout.rs` and `src/snap.rs` hold all
 of the behaviour and contain no operating-system code, so the same logic runs
 on both platforms and is covered by unit tests that run anywhere.
-`src/glow.rs` draws the outline in software. `src/platform/windows` and
-`src/platform/macos` are the thin layers that watch for drags and move
-windows.
+`src/glow.rs` draws the glass in software: windows are shapes in a distance
+field, merged with a smooth union that is pulled harder between two windows
+that are coming together, and shaded as glass from the same field.
+`src/platform/windows` and `src/platform/macos` are the thin layers that watch
+for drags, move windows, and keep each picture of glass in its own overlay
+window at the right place in the stacking order.
 
 ```sh
 cargo test --lib                      # behaviour tests, any OS
@@ -88,9 +107,11 @@ cargo run --release --features sim --bin coalesce-sim -- frames
 ```
 
 Every push is built on GitHub's Windows and macOS machines. Each build then
-runs `--self-test`, which opens two real windows and snaps, moves, resizes and
-minimizes them through the real code, and fails the build if a window ends up
-anywhere other than where it was meant to.
+runs `--self-test`, which opens two real windows and snaps, moves, resizes,
+tugs, tears apart and minimizes them through the real code, and fails the
+build if a window ends up anywhere other than where it was meant to. It also
+checks that each group's glass is on screen, covers what it should and sits
+directly above its windows.
 
 Pushing a tag such as `v0.2.0` (matching the version in `Cargo.toml`)
 publishes a release. Installed copies pick it up the next time they open.

@@ -4,6 +4,16 @@
 //! machine that has neither macOS nor Windows.
 //!
 //!   cargo run --release --features sim --bin coalesce-sim -- out_dir [scale]
+//!
+//! Everything the engine asks for (moving the other windows, redrawing the
+//! glass) is shown one frame late, because that is about how far behind the
+//! real thing runs: the window in hand is moved by the operating system at
+//! once, and everything else follows.
+//!
+//! Environment, for tuning the look:
+//!   COALESCE_SIM_BG=file.png     use this picture as the wallpaper
+//!   COALESCE_SIM_ONLY=90,200     only write these frames
+//!   COALESCE_SIM_LAG=0           show everything at once instead
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -13,7 +23,7 @@ use std::path::Path;
 
 use coalesce::engine::{Command, Desktop, Engine, EngineConfig, Mods};
 use coalesce::geom::{Point, Rect};
-use coalesce::glow::{self, Frame, GlowScene};
+use coalesce::glow::{self, Frame, GlowScene, Link, Shape, ShapeKind};
 use coalesce::layout::WinId;
 use coalesce::snap::WindowInfo;
 
@@ -30,9 +40,19 @@ struct Win {
     minimized: bool,
 }
 
+/// One picture of glass, as the platform would hold it.
+struct Layer {
+    scene: GlowScene,
+    above: Vec<WinId>,
+    frame: Option<Frame>,
+}
+
 struct Desk {
     wins: RefCell<Vec<Win>>,
+    layers: RefCell<HashMap<u32, Layer>>,
     scale: f64,
+    /// (renders, moves without a render, total milliseconds)
+    drawn: RefCell<(usize, usize, Vec<f64>)>,
 }
 
 impl Desk {
@@ -48,11 +68,40 @@ impl Desk {
         let w = wins.remove(i);
         wins.insert(0, w);
     }
-    fn apply(&self, cmds: &[Command], scene: &mut Option<GlowScene>) {
+    fn apply(&self, cmds: &[Command]) {
         for c in cmds {
             match c {
                 Command::SetFrame { id, rect, .. } => self.set(*id, *rect),
-                Command::Glow(s) => *scene = s.clone(),
+                Command::Glass { layer, scene: None, .. } => {
+                    self.layers.borrow_mut().remove(layer);
+                }
+                Command::Glass { layer, scene: Some(scene), above } => {
+                    let mut layers = self.layers.borrow_mut();
+                    let old = layers.remove(layer);
+                    // The same picture somewhere else is moved, not redrawn,
+                    // exactly as the real overlays do it.
+                    let moved = old.and_then(|o| {
+                        let (dx, dy) = o.scene.moved_to(scene)?;
+                        let mut f = o.frame?;
+                        f.origin = Point::new(f.origin.x + dx, f.origin.y + dy);
+                        Some(f)
+                    });
+                    let frame = match moved {
+                        Some(f) => {
+                            self.drawn.borrow_mut().1 += 1;
+                            Some(f)
+                        }
+                        None => {
+                            let started = std::time::Instant::now();
+                            let f = glow::render(scene, 1.0, None);
+                            let mut d = self.drawn.borrow_mut();
+                            d.0 += 1;
+                            d.2.push(started.elapsed().as_secs_f64() * 1000.0);
+                            f
+                        }
+                    };
+                    layers.insert(*layer, Layer { scene: scene.clone(), above: above.clone(), frame });
+                }
                 Command::Minimize(id) => {
                     self.wins.borrow_mut().iter_mut().find(|w| w.id == *id).unwrap().minimized = true
                 }
@@ -108,7 +157,35 @@ fn sd_round_rect(x: f32, y: f32, r: &Rect, rad: f32) -> f32 {
 }
 
 impl Canvas {
+    /// A picture stretched over the whole canvas, for comparing against
+    /// reference footage. Returns nothing if it cannot be read.
+    fn from_png(path: &str) -> Option<Self> {
+        let decoder = png::Decoder::new(std::io::BufReader::new(File::open(path).ok()?));
+        let mut reader = decoder.read_info().ok()?;
+        let mut buf = vec![0u8; reader.output_buffer_size()?];
+        let info = reader.next_frame(&mut buf).ok()?;
+        let step = match info.color_type {
+            png::ColorType::Rgb => 3,
+            png::ColorType::Rgba => 4,
+            _ => return None,
+        };
+        let (iw, ih) = (info.width as usize, info.height as usize);
+        let mut px = vec![0f32; W * H * 3];
+        for y in 0..H {
+            for x in 0..W {
+                let o = ((y * ih / H) * iw + x * iw / W) * step;
+                for c in 0..3 {
+                    px[(y * W + x) * 3 + c] = buf[o + c] as f32 / 255.0;
+                }
+            }
+        }
+        Some(Self { px })
+    }
+
     fn background() -> Self {
+        if let Some(bg) = std::env::var("COALESCE_SIM_BG").ok().and_then(|p| Self::from_png(&p)) {
+            return bg;
+        }
         // A warm wallpaper in the spirit of the reference video.
         let mut px = vec![0f32; W * H * 3];
         for y in 0..H {
@@ -197,8 +274,8 @@ impl Canvas {
         let sy = f.height as f64 / f.size.1;
         let x0 = f.origin.x.max(0.0) as usize;
         let y0 = f.origin.y.max(0.0) as usize;
-        let x1 = ((f.origin.x + f.size.0) as usize).min(W);
-        let y1 = ((f.origin.y + f.size.1) as usize).min(H);
+        let x1 = ((f.origin.x + f.size.0).max(0.0) as usize).min(W);
+        let y1 = ((f.origin.y + f.size.1).max(0.0) as usize).min(H);
         for y in y0..y1 {
             let fy = (((y as f64 + 0.5 - f.origin.y) * sy) as usize).min(f.height - 1);
             for x in x0..x1 {
@@ -250,19 +327,40 @@ enum Kind {
     ResizeRight,
 }
 
+/// One drag, from pressing the mouse to letting go. `path` is where the
+/// window has got to at each fraction of the way through: (fraction, dx, dy).
 struct Beat {
     start: f64,
     end: f64,
     id: WinId,
     kind: Kind,
-    dx: f64,
-    dy: f64,
+    path: &'static [(f64, f64, f64)],
     mods: Mods,
 }
 
 fn smooth(t: f64) -> f64 {
     let t = t.clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
+}
+
+/// Offset along a path at fraction `u`, easing in and out of every leg.
+fn along(path: &[(f64, f64, f64)], u: f64) -> (f64, f64) {
+    let mut from = (0.0, 0.0, 0.0);
+    for &to in path {
+        if u <= to.0 {
+            let k = smooth((u - from.0) / (to.0 - from.0).max(1e-9));
+            return (from.1 + (to.1 - from.1) * k, from.2 + (to.2 - from.2) * k);
+        }
+        from = to;
+    }
+    (from.1, from.2)
+}
+
+fn grab_point(kind: Kind, r: &Rect, s: f64) -> Point {
+    match kind {
+        Kind::Move => Point::new(r.x + r.w * 0.5, r.y + 15.0 * s),
+        Kind::ResizeRight => Point::new(r.right() + 2.0, r.y + r.h * 0.45),
+    }
 }
 
 fn main() {
@@ -277,12 +375,19 @@ fn main() {
     let scale: f64 = args.next().and_then(|s| s.parse().ok()).unwrap_or(1.0);
     std::fs::create_dir_all(&out).expect("output dir");
     let s = scale;
+    let only: Option<Vec<usize>> = std::env::var("COALESCE_SIM_ONLY")
+        .ok()
+        .map(|v| v.split(',').filter_map(|n| n.trim().parse().ok()).collect());
+    let lag = std::env::var("COALESCE_SIM_LAG").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1);
 
+    let dark = |id, rect| Win { id, rect, body: [0.12, 0.12, 0.13], bar: [0.16, 0.16, 0.17], dark: true, minimized: false };
     let desk = Desk {
         scale,
+        layers: RefCell::new(HashMap::new()),
+        drawn: RefCell::new((0, 0, Vec::new())),
         wins: RefCell::new(vec![
-            Win { id: 2, rect: Rect::new(1090.0, 170.0, 300.0, 250.0), body: [0.12, 0.12, 0.13], bar: [0.16, 0.16, 0.17], dark: true, minimized: false },
-            Win { id: 3, rect: Rect::new(1180.0, 640.0, 300.0, 250.0), body: [0.97, 0.95, 0.99], bar: [0.14, 0.14, 0.15], dark: false, minimized: false },
+            dark(2, Rect::new(1090.0, 170.0, 300.0, 250.0)),
+            Win { id: 3, rect: Rect::new(1236.0, 734.0, 300.0, 240.0), body: [0.97, 0.95, 0.99], bar: [0.14, 0.14, 0.15], dark: false, minimized: false },
             Win { id: 1, rect: Rect::new(110.0, 110.0, 700.0, 560.0), body: [1.0, 1.0, 1.0], bar: [0.90, 0.91, 0.93], dark: false, minimized: false },
         ]),
     };
@@ -290,25 +395,57 @@ fn main() {
     let none = Mods::default();
     let alt = Mods { detach: true, bypass: false };
     let beats = [
-        // Notes glides over to the browser's right edge.
-        Beat { start: 0.7, end: 2.3, id: 2, kind: Kind::Move, dx: -258.0, dy: -24.0, mods: none },
-        // Photos comes up under Notes.
-        Beat { start: 3.2, end: 4.8, id: 3, kind: Kind::Move, dx: -330.0, dy: 38.0, mods: none },
+        // Notes drifts toward the browser's right edge, hesitates while the
+        // two edges swell, comes close enough to join, and is let go.
+        Beat {
+            start: 0.6,
+            end: 3.9,
+            id: 2,
+            kind: Kind::Move,
+            path: &[(0.30, -206.0, -20.0), (0.46, -214.0, -22.0), (0.62, -234.0, -24.0), (0.74, -238.0, -24.0), (0.88, -252.0, -24.0), (1.0, -252.0, -24.0)],
+            mods: none,
+        },
+        // Photos slides in under Notes, then up to join.
+        Beat {
+            start: 5.0,
+            end: 7.9,
+            id: 3,
+            kind: Kind::Move,
+            path: &[(0.46, -384.0, 2.0), (0.60, -392.0, 0.0), (0.80, -396.0, -36.0), (1.0, -396.0, -36.0)],
+            mods: none,
+        },
         // Drag the seam between the browser and the column.
-        Beat { start: 5.7, end: 6.6, id: 1, kind: Kind::ResizeRight, dx: 110.0, dy: 0.0, mods: none },
-        Beat { start: 6.7, end: 7.5, id: 1, kind: Kind::ResizeRight, dx: -70.0, dy: 0.0, mods: none },
-        // Move the whole group.
-        Beat { start: 8.2, end: 9.4, id: 1, kind: Kind::Move, dx: -40.0, dy: 60.0, mods: none },
-        // Pull Photos back out with Alt/Option held.
-        Beat { start: 10.1, end: 11.3, id: 3, kind: Kind::Move, dx: 360.0, dy: 80.0, mods: alt },
+        Beat { start: 9.0, end: 9.9, id: 1, kind: Kind::ResizeRight, path: &[(1.0, 110.0, 0.0)], mods: none },
+        Beat { start: 10.0, end: 10.8, id: 1, kind: Kind::ResizeRight, path: &[(1.0, -70.0, 0.0)], mods: none },
+        // Move the whole group, gently and then briskly.
+        Beat { start: 11.6, end: 12.6, id: 1, kind: Kind::Move, path: &[(1.0, -50.0, 70.0)], mods: none },
+        Beat { start: 12.9, end: 13.3, id: 1, kind: Kind::Move, path: &[(1.0, 40.0, -90.0)], mods: none },
+        // Tug Photos a little way out with Alt/Option held and let go: the
+        // liquid holds and it springs back.
+        Beat {
+            start: 14.2,
+            end: 15.3,
+            id: 3,
+            kind: Kind::Move,
+            path: &[(0.55, 46.0, 24.0), (1.0, 50.0, 26.0)],
+            mods: alt,
+        },
+        // Then pull it right out: the liquid stretches thin and tears.
+        Beat {
+            start: 16.3,
+            end: 18.6,
+            id: 3,
+            kind: Kind::Move,
+            path: &[(0.24, 50.0, 26.0), (0.42, 62.0, 33.0), (1.0, 392.0, 86.0)],
+            mods: alt,
+        },
     ];
-    let total = 12.2;
+    let total = 19.8;
 
     let bg = Canvas::background();
-    let mut scene: Option<GlowScene> = None;
     let mut active: Option<(usize, Rect, Point)> = None;
     let mut cursor = Point::new(900.0, 520.0);
-    let mut times: Vec<f64> = Vec::new();
+    let mut waiting: std::collections::VecDeque<Vec<Command>> = std::collections::VecDeque::new();
     let frames = (total * FPS) as usize;
 
     for n in 0..frames {
@@ -317,12 +454,12 @@ fn main() {
 
         if let Some((bi, from, grab)) = active {
             let b = &beats[bi];
-            let k = smooth((t - b.start) / (b.end - b.start));
+            let (dx, dy) = along(b.path, (t - b.start) / (b.end - b.start));
             let rect = match b.kind {
-                Kind::Move => from.translate(b.dx * k, b.dy * k).round(),
-                Kind::ResizeRight => Rect::new(from.x, from.y, (from.w + b.dx * k).round(), from.h),
+                Kind::Move => from.translate(dx, dy).round(),
+                Kind::ResizeRight => Rect::new(from.x, from.y, (from.w + dx).round(), from.h),
             };
-            cursor = Point::new(grab.x + b.dx * k, grab.y + b.dy * k);
+            cursor = Point::new(grab.x + dx, grab.y + dy);
             desk.set(b.id, rect);
             if t >= b.end {
                 cmds.extend(engine.drag_end(rect, cursor, b.mods, &desk, t));
@@ -333,10 +470,7 @@ fn main() {
         } else if let Some(bi) = beats.iter().position(|b| t >= b.start && t < b.end) {
             let b = &beats[bi];
             let from = desk.rect(b.id);
-            let grab = match b.kind {
-                Kind::Move => Point::new(from.x + from.w * 0.5, from.y + 15.0 * s),
-                Kind::ResizeRight => Point::new(from.right() + 2.0, from.y + from.h * 0.45),
-            };
+            let grab = grab_point(b.kind, &from, s);
             cursor = grab;
             desk.to_front(b.id);
             cmds.extend(engine.window_focused(b.id, t));
@@ -344,11 +478,7 @@ fn main() {
             active = Some((bi, from, grab));
         } else if let Some(next) = beats.iter().find(|b| b.start > t) {
             // Ease the cursor toward where the next drag will begin.
-            let from = desk.rect(next.id);
-            let goal = match next.kind {
-                Kind::Move => Point::new(from.x + from.w * 0.5, from.y + 15.0 * s),
-                Kind::ResizeRight => Point::new(from.right() + 2.0, from.y + from.h * 0.45),
-            };
+            let goal = grab_point(next.kind, &desk.rect(next.id), s);
             let k = 0.09;
             cursor = Point::new(cursor.x + (goal.x - cursor.x) * k, cursor.y + (goal.y - cursor.y) * k);
         }
@@ -356,21 +486,36 @@ fn main() {
         if engine.wants_ticks() {
             cmds.extend(engine.tick(&desk, t));
         }
-        desk.apply(&cmds, &mut scene);
+        // What the engine asks for now takes effect `lag` frames from now.
+        waiting.push_back(cmds);
+        while waiting.len() > lag {
+            desk.apply(&waiting.pop_front().unwrap());
+        }
 
+        if only.as_ref().is_some_and(|o| !o.contains(&n)) {
+            continue;
+        }
         let mut canvas = Canvas { px: bg.px.clone() };
         {
+            // Back to front, each layer of glass directly above the highest
+            // of the windows it belongs to.
             let wins = desk.wins.borrow();
-            for w in wins.iter().rev().filter(|w| !w.minimized) {
+            let layers = desk.layers.borrow();
+            let front_of = |l: &Layer| {
+                wins.iter().position(|w| !w.minimized && l.above.contains(&w.id)).unwrap_or(usize::MAX)
+            };
+            for (i, w) in wins.iter().enumerate().rev() {
+                if w.minimized {
+                    continue;
+                }
                 canvas.window(w, s as f32);
-            }
-        }
-        if let Some(sc) = &scene {
-            let started = std::time::Instant::now();
-            let clip = Rect::new(0.0, 0.0, W as f64, H as f64);
-            if let Some(frame) = glow::render(sc, 1.0, Some(&clip)) {
-                times.push(started.elapsed().as_secs_f64() * 1000.0);
-                canvas.overlay(&frame);
+                let mut here: Vec<(&u32, &Layer)> = layers.iter().filter(|(_, l)| front_of(l) == i).collect();
+                here.sort_by_key(|(id, _)| std::cmp::Reverse(**id));
+                for (_, l) in here {
+                    if let Some(f) = &l.frame {
+                        canvas.overlay(f);
+                    }
+                }
             }
         }
         canvas.cursor(cursor, s as f32, active.is_some());
@@ -378,41 +523,47 @@ fn main() {
     }
 
     let rects: HashMap<WinId, Rect> = desk.windows().into_iter().map(|w| (w.id, w.rect)).collect();
+    let (renders, moves, mut times) = desk.drawn.take();
     times.sort_by(|a, b| a.partial_cmp(b).unwrap());
     let avg = times.iter().sum::<f64>() / times.len().max(1) as f64;
     let p95 = times.get(times.len() * 95 / 100).copied().unwrap_or(0.0);
     let worst = times.last().copied().unwrap_or(0.0);
     println!(
-        "frames: {frames}, outline renders: {} (avg {avg:.2} ms, p95 {p95:.2} ms, worst {worst:.2} ms)",
-        times.len()
+        "frames: {frames}, glass drawn {renders} times (avg {avg:.2} ms, p95 {p95:.2} ms, worst {worst:.2} ms), moved without drawing {moves} times"
     );
-    println!("groups at the end: {}", engine.groups().len());
+    println!("groups at the end: {}, layers of glass showing: {}", engine.groups().len(), desk.layers.borrow().len());
     for id in [1, 2, 3] {
         println!("window {id}: {:?}", rects[&id]);
     }
 }
 
-/// Time the outline renderer on fixed scenes: a settled three-window group,
-/// and a window approaching it with a ghost showing.
+/// Time the glass renderer on fixed scenes: a settled three-window group,
+/// a window joined to it by a bridge with a ghost showing, and the same with
+/// the dragged window's glass half faded.
 fn bench(ppu: f64) {
-    use coalesce::glow::{Shape, ShapeKind};
-    let solid = |x: f64, y: f64, w: f64, h: f64, strength: f64| Shape {
+    let shape = |x: f64, y: f64, w: f64, h: f64, kind: ShapeKind, strength: f64| Shape {
         rect: Rect::new(x, y, w, h),
-        kind: ShapeKind::Solid,
+        kind,
         strength,
+        band: if kind == ShapeKind::Ghost { 0.0 } else { 6.0 },
     };
     let group = vec![
-        solid(100.0, 100.0, 800.0, 600.0, 1.0),
-        solid(908.0, 100.0, 300.0, 296.0, 1.0),
-        solid(908.0, 404.0, 300.0, 296.0, 1.0),
+        shape(100.0, 100.0, 800.0, 600.0, ShapeKind::Solid, 1.0),
+        shape(912.0, 100.0, 300.0, 294.0, ShapeKind::Solid, 1.0),
+        shape(912.0, 406.0, 300.0, 294.0, ShapeKind::Solid, 1.0),
     ];
     let mut approach = group.clone();
-    approach.push(Shape { rect: Rect::new(1225.0, 180.0, 300.0, 250.0), kind: ShapeKind::Held, strength: 1.0 });
-    approach.push(Shape { rect: Rect::new(1216.0, 100.0, 300.0, 600.0), kind: ShapeKind::Ghost, strength: 1.0 });
+    approach.push(shape(1250.0, 180.0, 300.0, 250.0, ShapeKind::Held, 1.0));
+    approach.push(shape(1224.0, 100.0, 300.0, 600.0, ShapeKind::Ghost, 1.0));
     let mut fast = approach.clone();
     fast[3].strength = 0.6;
-    for (name, shapes) in [("settled group", group), ("approach + ghost", approach), ("approach, fading", fast)] {
-        let scene = GlowScene { shapes, blend: 40.0, intensity: 1.0, radius: 10.0, scale: 1.0 };
+    let link = Link { a: 1, b: 3, side: coalesce::geom::Side::Right, pull: 2.3, spread: 0.62 };
+    for (name, shapes, links) in [
+        ("settled group", group, vec![]),
+        ("bridge + ghost", approach, vec![link]),
+        ("bridge, fading", fast, vec![link]),
+    ] {
+        let scene = GlowScene { shapes, links, intensity: 1.0, radius: 10.0, scale: 1.0, still: false };
         let mut best = f64::MAX;
         let mut total = 0.0;
         let runs = 60;

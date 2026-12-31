@@ -28,7 +28,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_DESTROY, WM_TIMER, WNDCLASSEXW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
-use super::overlay::Overlay;
+use super::overlay::Glass;
 use super::wm::{self, id_of, WinDesk};
 use super::{apply, message_loop, start_app, stop_app, with_app};
 use crate::config::Settings;
@@ -168,34 +168,49 @@ fn place(hwnd: HWND, rect: &Rect) {
 }
 
 /// Run the engine until it has nothing more to do.
-fn settle(engine: &mut Engine, clock: &Clock, overlay: &mut Option<Overlay>) {
-    for _ in 0..150 {
-        pump(30);
+fn settle(engine: &mut Engine, clock: &Clock, glass: &mut Glass) {
+    for _ in 0..300 {
+        pump(20);
         if !engine.wants_ticks() {
             break;
         }
         let cmds = engine.tick(&WinDesk::new(), clock.now());
-        apply(cmds, overlay.as_mut());
+        apply(cmds, glass);
     }
     pump(150);
+    glass.restack();
 }
 
 /// Pretend the user dragged `hwnd` from where it is to `to`.
-fn drag(engine: &mut Engine, clock: &Clock, overlay: &mut Option<Overlay>, hwnd: HWND, to: Rect) {
+fn drag(engine: &mut Engine, clock: &Clock, glass: &mut Glass, hwnd: HWND, to: Rect, mods: Mods) {
     let from = rect_of(hwnd);
     engine.drag_start(id_of(hwnd), from, clock.now());
     for i in 1..=8 {
         wm::set_frame(hwnd, &Rect::lerp(&from, &to, i as f64 / 8.0).round());
         pump(40);
-        let cmds = engine.drag_update(rect_of(hwnd), Mods::default(), &WinDesk::new(), clock.now());
-        apply(cmds, overlay.as_mut());
+        let cmds = engine.drag_update(rect_of(hwnd), mods, &WinDesk::new(), clock.now());
+        apply(cmds, glass);
     }
     pump(60);
     let end = rect_of(hwnd);
     let cursor = Point::new(end.x + end.w / 2.0, end.y + 10.0);
-    let cmds = engine.drag_end(end, cursor, Mods::default(), &WinDesk::new(), clock.now());
-    apply(cmds, overlay.as_mut());
-    settle(engine, clock, overlay);
+    let cmds = engine.drag_end(end, cursor, mods, &WinDesk::new(), clock.now());
+    apply(cmds, glass);
+    settle(engine, clock, glass);
+}
+
+/// Is the glass of this layer on screen, covering what it should, and
+/// directly above the frontmost of these windows?
+fn glass_in_place(glass: &Glass, layer: u32, windows: &[HWND]) -> (bool, String) {
+    let top = wm::highest(windows);
+    let above = top.and_then(|t| glass.directly_above(layer, t));
+    let covers = glass.covers(layer);
+    let ok = above == Some(true) && covers == Some(true);
+    let mut text = format!("directly above: {above:?}, covers its area: {covers:?}");
+    if let (false, Some(t)) = (ok, top) {
+        text.push_str(&format!("; in front of {:#x}:{}", t.0 as usize, wm::in_front_of(t, 6)));
+    }
+    (ok, text)
 }
 
 /// Do the real windows sit where the engine believes they do?
@@ -285,18 +300,38 @@ pub fn run(report_path: Option<PathBuf>) -> i32 {
     let seen = [a, b].iter().all(|h| listed.iter().any(|w| w.id == id_of(*h)));
     r.check("window list includes both", seen, format!("{} windows listed", listed.len()));
 
-    // 2. The overlay window.
-    let module = unsafe { GetModuleHandleW(None) };
-    let mut overlay = module.ok().and_then(|m| Overlay::new(m.into()));
-    r.check("create the overlay window", overlay.is_some(), "");
-
-    // 3. Snap B onto A's right edge.
+    // 2. Snap B onto A's right edge.
+    let Ok(module) = (unsafe { GetModuleHandleW(None) }) else {
+        r.check("find this program's own module", false, "");
+        return finish(r, report_path, kids);
+    };
+    let mut glass = Glass::new(module.into());
     let settings = Settings { animate: false, ..Settings::default() };
     let radius = if super::install::is_windows_11() { 8.0 } else { 0.0 };
-    let mut engine = Engine::new(settings.engine_config(radius));
+    let mut engine = Engine::new(settings.engine_config(radius, super::FOLLOW_SPEED));
     let clock = Clock::new();
     let gap = (settings.gap * scale).round();
-    drag(&mut engine, &clock, &mut overlay, b, Rect::new(a_home.right() + 12.0, b_home.y, b_home.w, b_home.h));
+    let none = Mods::default();
+
+    // On the way in, with B still a little way off, the liquid between the
+    // two loose windows is showing just above A.
+    let near = Rect::new(a_home.right() + 70.0 * scale, b_home.y, b_home.w, b_home.h);
+    engine.drag_start(id_of(b), rect_of(b), clock.now());
+    for _ in 0..6 {
+        wm::set_frame(b, &near);
+        pump(40);
+        let cmds = engine.drag_update(rect_of(b), none, &WinDesk::new(), clock.now());
+        apply(cmds, &mut glass);
+    }
+    glass.restack();
+    let (ok, text) = glass_in_place(&glass, 0, &[a]);
+    r.check("liquid shows between two windows that are close", ok, text);
+    let cmds = engine.drag_cancel(clock.now());
+    apply(cmds, &mut glass);
+    settle(&mut engine, &clock, &mut glass);
+    r.check("and is gone again when they part", glass.covers(0).is_none(), "");
+
+    drag(&mut engine, &clock, &mut glass, b, Rect::new(a_home.right() + 12.0, b_home.y, b_home.w, b_home.h), none);
     let (ra, rb) = (rect_of(a), rect_of(b));
     let grouped = engine.groups().len() == 1 && engine.groups()[0].len() == 2;
     r.check("dropping B beside A makes a group", grouped, format!("{} groups", engine.groups().len()));
@@ -305,42 +340,74 @@ pub fn run(report_path: Option<PathBuf>) -> i32 {
     let fitted = (rb.h - ra.h).abs() <= 2.0 && (rb.y - ra.y).abs() <= 2.0 && (rb.x - (ra.right() + gap)).abs() <= 2.0;
     r.check("B took A's height and sits one gap to its right", fitted, format!("A {ra:?} B {rb:?} gap {gap}"));
 
-    // 4. Drag A: the group moves as one.
+    // 3. The group's standing frame of glass.
+    let gid = engine.groups().first().map(|g| g.id).unwrap_or(0);
+    let (ok, text) = glass_in_place(&glass, gid, &[a, b]);
+    r.check("the group has a frame of glass directly above its windows", ok, text);
+
+    // 4. Drag A: the group moves as one, and the frame with it.
     let before_b = rect_of(b);
-    drag(&mut engine, &clock, &mut overlay, a, rect_of(a).translate(30.0, 24.0));
+    let (_, moves_before) = glass.counts(gid);
+    drag(&mut engine, &clock, &mut glass, a, rect_of(a).translate(30.0, 24.0), none);
     let after_b = rect_of(b);
     let followed = (after_b.x - before_b.x - 30.0).abs() <= 2.0 && (after_b.y - before_b.y - 24.0).abs() <= 2.0;
     r.check("moving A carries B along", followed, format!("B went from {before_b:?} to {after_b:?}"));
     let (ok, text) = layout_matches(&engine);
     r.check("layout still matches after the move", ok, text);
+    let (ok, text) = glass_in_place(&glass, gid, &[a, b]);
+    r.check("the frame went with the group", ok, text);
+    let (draws, moves) = glass.counts(gid);
+    r.soft("the frame was carried along rather than redrawn", moves > moves_before, format!("{draws} draws, {moves} moves"));
 
     // 5. Drag the seam: widen A by 40 and B gives up 40.
     let (ra, rb) = (rect_of(a), rect_of(b));
-    drag(&mut engine, &clock, &mut overlay, a, Rect::new(ra.x, ra.y, ra.w + 40.0, ra.h));
+    drag(&mut engine, &clock, &mut glass, a, Rect::new(ra.x, ra.y, ra.w + 40.0, ra.h), none);
     let (ra2, rb2) = (rect_of(a), rect_of(b));
     let traded = (ra2.w - ra.w - 40.0).abs() <= 2.0 && (rb2.x - rb.x - 40.0).abs() <= 2.0 && (rb.w - rb2.w - 40.0).abs() <= 2.0;
     r.check("widening A narrows B by the same amount", traded, format!("A {ra:?} -> {ra2:?}, B {rb:?} -> {rb2:?}"));
+    let (ok, text) = glass_in_place(&glass, gid, &[a, b]);
+    r.check("the frame follows the seam", ok, text);
 
-    // 6. Minimize A: B follows. Restore A: B comes back.
+    // 6. Tug B a little way out with the pull-out key held, and let go: it
+    //    springs back. Pull it far: it tears free and the group is gone.
+    let pull = Mods { detach: true, bypass: false };
+    let home = rect_of(b);
+    drag(&mut engine, &clock, &mut glass, b, home.translate(24.0 * scale, 14.0 * scale), pull);
+    let back = rect_of(b).approx_eq(&home, 2.0) && engine.groups().len() == 1;
+    r.check("a window tugged a little way springs back", back, format!("B {:?}, was {home:?}", rect_of(b)));
+    let (ok, text) = glass_in_place(&glass, gid, &[a, b]);
+    r.check("and the frame closes over it again", ok, text);
+
+    // 7. Minimize A: B follows, and the frame goes. Restore A: both return.
     unsafe {
         let _ = ShowWindow(a, SW_MINIMIZE);
     }
     pump(300);
     let cmds = engine.window_minimized(id_of(a), clock.now());
-    apply(cmds, overlay.as_mut());
+    apply(cmds, &mut glass);
     pump(900);
     r.check("minimizing A minimizes B", wm::is_minimized(b), "");
+    r.check("the frame goes when the group is minimized", glass.covers(gid).is_none(), "");
     unsafe {
         let _ = ShowWindow(a, SW_RESTORE);
     }
     pump(300);
     let cmds = engine.window_restored(id_of(a), clock.now());
-    apply(cmds, overlay.as_mut());
+    apply(cmds, &mut glass);
     pump(900);
     r.check("restoring A restores B", !wm::is_minimized(b), "");
-    drop(overlay);
+    settle(&mut engine, &clock, &mut glass);
+    let (ok, text) = glass_in_place(&glass, gid, &[a, b]);
+    r.check("the frame comes back with the group", ok, text);
 
-    // 7. The whole app, driven by real mouse input. This is the only step
+    // 8. Pull B right out.
+    let from = rect_of(b);
+    drag(&mut engine, &clock, &mut glass, b, from.translate(260.0 * scale, 120.0 * scale), pull);
+    r.check("a window pulled far out tears free", engine.groups().is_empty(), format!("{} groups", engine.groups().len()));
+    r.check("and the frame goes with the group", glass.covers(gid).is_none(), "");
+    drop(glass);
+
+    // 9. The whole app, driven by real mouse input. This is the only step
     //    that exercises the system event hooks. Some build machines have no
     //    interactive desktop to send input to, so it warns instead of failing.
     place(a, &a_home);
@@ -380,15 +447,21 @@ pub fn run(report_path: Option<PathBuf>) -> i32 {
             let outcome = with_app(|app| {
                 let groups = app.engine.groups().len();
                 let (ok, text) = layout_matches(&app.engine);
-                (groups, ok, text)
+                let framed = app.engine.groups().first().map(|g| {
+                    let members: Vec<HWND> = g.members().into_iter().map(wm::hwnd_of).collect();
+                    glass_in_place(&app.glass, g.id, &members)
+                });
+                (groups, ok, text, framed)
             });
             stop_app();
             let moved = !rect_of(b).approx_eq(&b_home, 4.0);
             r.soft("real mouse input moved window B", moved, format!("B is at {:?}", rect_of(b)));
             match outcome {
-                Some((groups, ok, text)) => {
+                Some((groups, ok, text, framed)) => {
                     r.soft("the app saw the drag and formed a group", groups == 1, format!("{groups} groups"));
                     r.soft("windows are where the engine put them after a real drag", groups == 1 && ok, text);
+                    let (ok, text) = framed.unwrap_or((false, "no group to frame".into()));
+                    r.soft("the running app keeps a frame of glass on that group", ok, text);
                 }
                 None => r.soft("read the app state after the mouse test", false, ""),
             }

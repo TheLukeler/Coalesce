@@ -336,6 +336,33 @@ impl Group {
         self.len() == 0
     }
 
+    /// The windows that share a seam with `id`: each with the side of *its
+    /// own* frame that faces `id`, and the length of edge the two share.
+    pub fn neighbours(&self, id: WinId) -> Vec<(WinId, Side, f64)> {
+        let layout = self.layout();
+        let Some(cell) = layout.iter().find(|(m, _)| *m == id).map(|(_, r)| *r) else { return Vec::new() };
+        let close = |a: f64, b: f64| (a - b).abs() <= 1.5;
+        let shared = |a0: f64, a1: f64, b0: f64, b1: f64| a1.min(b1) - a0.max(b0);
+        let mut out = Vec::new();
+        for (m, r) in layout {
+            if m == id {
+                continue;
+            }
+            let across = shared(r.y, r.bottom(), cell.y, cell.bottom());
+            let along = shared(r.x, r.right(), cell.x, cell.right());
+            if close(r.right() + self.gap, cell.x) && across > 4.0 {
+                out.push((m, Side::Right, across));
+            } else if close(cell.right() + self.gap, r.x) && across > 4.0 {
+                out.push((m, Side::Left, across));
+            } else if close(r.bottom() + self.gap, cell.y) && along > 4.0 {
+                out.push((m, Side::Bottom, along));
+            } else if close(cell.bottom() + self.gap, r.y) && along > 4.0 {
+                out.push((m, Side::Top, along));
+            }
+        }
+        out
+    }
+
     pub fn translate(&mut self, dx: f64, dy: f64) {
         self.rect = self.rect.translate(dx, dy);
     }
@@ -760,5 +787,18 @@ mod tests {
         assert!(!g.touches_outer(2, Side::Bottom));
         assert_eq!(g.side_coverage(1, Side::Left), 1.0);
         assert!(g.side_coverage(2, Side::Right) < 0.5);
+    }
+
+    #[test]
+    fn neighbours_are_found_with_the_side_that_faces_the_window() {
+        let g = video_group();
+        // Photos (3) sits under Notes (2) and to the right of the browser (1).
+        let mut n = g.neighbours(3);
+        n.sort_by_key(|(id, _, _)| *id);
+        assert_eq!(n.iter().map(|(id, side, _)| (*id, *side)).collect::<Vec<_>>(), vec![(1, Side::Right), (2, Side::Bottom)]);
+        assert_eq!(n[1].2, g.rect_of(3).unwrap().w);
+        // The browser touches both windows of the column.
+        assert_eq!(g.neighbours(1).len(), 2);
+        assert!(g.neighbours(99).is_empty());
     }
 }

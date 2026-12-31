@@ -21,7 +21,8 @@ use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, KillTimer,
     MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetTimer,
-    TranslateMessage, EVENT_OBJECT_DESTROY, EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND,
+    TranslateMessage, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_LOCATIONCHANGE,
+    EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND,
     EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND,
     EVENT_SYSTEM_MOVESIZESTART, IDYES, MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND, MB_TOPMOST,
     MB_YESNO, MSG, SW_SHOWNORMAL, WINDOW_EX_STYLE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
@@ -29,13 +30,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WNDCLASSEXW, WS_OVERLAPPED,
 };
 
-use self::overlay::Overlay;
+use self::overlay::Glass;
 use self::tray::{Item, Tray, MAIN_CLASS, WM_TRAY};
 use self::wm::{hwnd_of, id_of, WinDesk};
 use super::Clock;
 use crate::config::{Settings, VERSION};
 use crate::engine::{Command, Engine, Mods};
 use crate::glow::GlowScene;
+use crate::layout::WinId;
 use crate::update::Updater;
 
 const TIMER_TICK: usize = 1;
@@ -49,6 +51,11 @@ const ID_GLOW: u32 = 11;
 const ID_ANIMATE: u32 = 12;
 const ID_GROUP_MIN: u32 = 13;
 const ID_GROUP_RAISE: u32 = 14;
+const ID_FRAME: u32 = 15;
+
+/// How fast, in design pixels a second, a group can be dragged before its
+/// frame is faded rather than shown trailing behind the windows.
+const FOLLOW_SPEED: f64 = 1300.0;
 const ID_UNGROUP: u32 = 20;
 const ID_AUTOSTART: u32 = 30;
 const ID_UPDATE: u32 = 31;
@@ -63,7 +70,7 @@ struct App {
     engine: Engine,
     settings: Settings,
     corner_radius: f64,
-    overlay: Option<Overlay>,
+    glass: Glass,
     tray: Tray,
     /// The window the user is moving or resizing right now.
     drag: Option<HWND>,
@@ -75,6 +82,9 @@ struct App {
     watch: Option<(HWND, crate::geom::Rect, f64)>,
     /// Set once a press has been ruled out, until the button comes back up.
     watch_spent: bool,
+    /// A grouped window moved without anyone dragging it (a keyboard
+    /// shortcut, its own program): look at the groups again soon.
+    nudged: bool,
     move_hook: Option<HWINEVENTHOOK>,
     hooks: Vec<HWINEVENTHOOK>,
     ticking: bool,
@@ -128,23 +138,36 @@ unsafe extern "system" fn on_win_event(
 }
 
 /// Carry out the engine's commands.
-fn apply(cmds: Vec<Command>, overlay: Option<&mut Overlay>) {
-    let mut glow: Option<Option<GlowScene>> = None;
+fn apply(cmds: Vec<Command>, glass: &mut Glass) {
+    // Several pictures of the same layer can arrive in one batch; only the
+    // last of each is worth drawing. Their order is kept, because new glass
+    // is meant to go up before old glass comes down.
+    let mut pictures: Vec<(u32, Option<GlowScene>, Vec<WinId>)> = Vec::new();
+    let mut raised = false;
     for cmd in cmds {
         match cmd {
             Command::SetFrame { id, rect, .. } => wm::set_frame(hwnd_of(id), &rect),
             Command::Minimize(id) => wm::minimize(hwnd_of(id)),
             Command::Restore(id) => wm::restore(hwnd_of(id)),
-            Command::Raise { ids, leader } => wm::raise_behind(&ids, hwnd_of(leader)),
-            // Several outline updates can arrive in one batch; draw the last.
-            Command::Glow(scene) => glow = Some(scene),
+            Command::Raise { ids, leader } => {
+                wm::raise_behind(&ids, hwnd_of(leader));
+                raised = true;
+            }
+            Command::Glass { layer, scene, above } => {
+                pictures.retain(|(l, _, _)| *l != layer);
+                pictures.push((layer, scene, above));
+            }
         }
     }
-    if let (Some(scene), Some(overlay)) = (glow, overlay) {
+    for (layer, scene, above) in pictures {
         match scene {
-            Some(scene) => overlay.show(&scene, &wm::virtual_screen()),
-            None => overlay.hide(),
+            Some(scene) => glass.show(layer, &scene, &above),
+            None => glass.hide(layer),
         }
+    }
+    if raised {
+        // The windows come forward a moment from now; the glass must follow.
+        glass.restack_soon();
     }
 }
 
@@ -162,8 +185,12 @@ impl App {
             EVENT_OBJECT_LOCATIONCHANGE => {
                 if self.drag == Some(hwnd) {
                     self.drag_moved();
+                } else if self.drag.is_none() && self.engine.group_of(id).is_some() && !self.engine.is_settling(id) {
+                    self.nudged = true;
                 }
             }
+            // A window went to, or came back from, another virtual desktop.
+            EVENT_OBJECT_CLOAKED | EVENT_OBJECT_UNCLOAKED => self.glass.restack(),
             EVENT_SYSTEM_MINIMIZESTART => {
                 let cmds = self.engine.window_minimized(id, now);
                 self.execute(cmds);
@@ -175,6 +202,7 @@ impl App {
             EVENT_SYSTEM_FOREGROUND => {
                 let cmds = self.engine.window_focused(id, now);
                 self.execute(cmds);
+                self.glass.restack_soon();
             }
             EVENT_OBJECT_DESTROY => {
                 let tracked = self.drag == Some(hwnd) || self.engine.group_of(id).is_some();
@@ -183,7 +211,6 @@ impl App {
                     if self.drag == Some(hwnd) {
                         self.drag = None;
                         self.drag_watched = false;
-                        self.unhook_moves();
                     }
                     let cmds = self.engine.window_gone(id, now);
                     self.execute(cmds);
@@ -208,10 +235,18 @@ impl App {
         self.drag = Some(hwnd);
         self.drag_watched = false;
         self.engine.drag_start(id_of(hwnd), rect, self.now());
-        if self.move_hook.is_none() {
-            // Position changes are noisy system-wide, so only listen while
-            // something is actually being dragged.
+        self.sync_move_hook();
+    }
+
+    /// Position changes are noisy system-wide, so only listen for them while
+    /// something is being dragged or there are groups whose frames have to
+    /// keep up with their windows.
+    fn sync_move_hook(&mut self) {
+        let want = self.drag.is_some() || !self.engine.groups().is_empty();
+        if want && self.move_hook.is_none() {
             self.move_hook = hook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE);
+        } else if !want {
+            self.unhook_moves();
         }
     }
 
@@ -280,7 +315,6 @@ impl App {
         }
         self.drag = None;
         self.drag_watched = false;
-        self.unhook_moves();
         let now = self.now();
         let Some(rect) = wm::visible_rect(hwnd) else {
             let cmds = self.engine.window_gone(id_of(hwnd), now);
@@ -306,10 +340,11 @@ impl App {
     }
 
     fn execute(&mut self, cmds: Vec<Command>) {
-        apply(cmds, self.overlay.as_mut());
+        apply(cmds, &mut self.glass);
     }
 
     fn sync_timers(&mut self) {
+        self.sync_move_hook();
         let want = self.drag.is_some() || self.watch.is_some() || self.engine.wants_ticks();
         if want == self.ticking {
             return;
@@ -326,7 +361,17 @@ impl App {
 
     fn on_timer(&mut self, id: usize) {
         match id {
-            TIMER_WATCH => self.watch_for_drag(),
+            TIMER_WATCH => {
+                self.watch_for_drag();
+                self.glass.on_timer();
+                // With the button up, a grouped window that moved was moved
+                // by something other than a drag. Catch up with it now
+                // rather than at the next routine check.
+                if self.nudged && self.drag.is_none() && !wm::primary_button_down() {
+                    self.nudged = false;
+                    self.check_groups();
+                }
+            }
             TIMER_TICK => {
                 self.watch_for_drag();
                 // Also poll the dragged window, so a key pressed while the
@@ -359,6 +404,13 @@ impl App {
                 }
             }
         }
+        self.check_groups();
+        self.glass.restack();
+    }
+
+    /// Notice anything that happened to grouped windows without an event
+    /// telling us: closed, maximized, hidden, sent full screen, or moved.
+    fn check_groups(&mut self) {
         let now = self.now();
         for id in self.engine.grouped_ids() {
             let hwnd = hwnd_of(id);
@@ -383,7 +435,8 @@ impl App {
             Item::Label(self.updater.status_text()),
             Item::Separator,
             Item::Check { id: ID_ENABLED, text: "Snap windows together", checked: s.enabled },
-            Item::Check { id: ID_GLOW, text: "Liquid outline", checked: s.glow },
+            Item::Check { id: ID_GLOW, text: "Liquid glass", checked: s.glow },
+            Item::Check { id: ID_FRAME, text: "Keep a glass frame round groups", checked: s.frame },
             Item::Check { id: ID_ANIMATE, text: "Animate windows", checked: s.animate },
             Item::Check { id: ID_GROUP_MIN, text: "Minimize a group together", checked: s.group_minimize },
             Item::Check { id: ID_GROUP_RAISE, text: "Bring a group forward together", checked: s.group_raise },
@@ -401,13 +454,16 @@ impl App {
 
     fn apply_settings(&mut self) {
         self.settings.save();
-        self.engine.set_config(self.settings.engine_config(self.corner_radius));
+        self.engine.set_config(self.settings.engine_config(self.corner_radius, FOLLOW_SPEED));
+        let cmds = self.engine.refresh(self.now());
+        self.execute(cmds);
     }
 
     fn on_menu(&mut self, id: u32) {
         match id {
             ID_ENABLED => self.settings.enabled = !self.settings.enabled,
             ID_GLOW => self.settings.glow = !self.settings.glow,
+            ID_FRAME => self.settings.frame = !self.settings.frame,
             ID_ANIMATE => self.settings.animate = !self.settings.animate,
             ID_GROUP_MIN => self.settings.group_minimize = !self.settings.group_minimize,
             ID_GROUP_RAISE => self.settings.group_raise = !self.settings.group_raise,
@@ -578,20 +634,22 @@ fn start_app(settings: &Settings, updater: &Updater, quiet: bool) -> Option<HWND
         hwnd,
         pid: unsafe { GetCurrentProcessId() },
         clock: Clock::new(),
-        engine: Engine::new(settings.engine_config(corner_radius)),
+        engine: Engine::new(settings.engine_config(corner_radius, FOLLOW_SPEED)),
         corner_radius,
-        overlay: Overlay::new(instance),
+        glass: Glass::new(instance),
         tray: Tray::new(hwnd, !quiet),
         drag: None,
         drag_watched: false,
         watch: None,
         watch_spent: false,
+        nudged: false,
         move_hook: None,
         hooks: [
             (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
             (EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND),
             (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
             (EVENT_OBJECT_DESTROY, EVENT_OBJECT_DESTROY),
+            (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
         ]
         .into_iter()
         .chain(std::env::var_os("COALESCE_TRACE").map(|_| (0x0001, 0x7FFF_FFFF)))

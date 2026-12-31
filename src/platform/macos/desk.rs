@@ -109,6 +109,34 @@ pub fn list_windows(own_pid: i32) -> Vec<Listed> {
     out
 }
 
+/// Every window on screen at the level ordinary windows live at, front to
+/// back and with nothing left out, our own included. This is the stacking
+/// order the glass has to find its place in.
+pub fn stack(own_pid: i32, dragging: Option<u32>) -> super::overlay::Stack {
+    let options = kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements;
+    let mut ids = Vec::new();
+    let mut front = None;
+    if let Some(array) = copy_window_info(options, kCGNullWindowID) {
+        for item in array.iter() {
+            let dict = *item as CFDictionaryRef;
+            if dict.is_null() {
+                continue;
+            }
+            let Some(w) = (unsafe { listed(dict) }) else { continue };
+            ids.push((w.id, w.pid));
+            let ordinary = w.pid != own_pid
+                && w.rect.w >= 120.0
+                && w.rect.h >= 80.0
+                && !unsafe { string(dict, kCGWindowOwnerName) }
+                    .is_some_and(|owner| SYSTEM_OWNERS.contains(&owner.as_str()));
+            if ordinary && front.is_none() {
+                front = Some(w.id);
+            }
+        }
+    }
+    super::overlay::Stack { ids, own_pid, front, dragging }
+}
+
 /// Where one window is right now, whether or not it is on screen.
 pub fn window_rect(id: u32) -> Option<Rect> {
     let array = copy_window_info(kCGWindowListOptionIncludingWindow, id)?;

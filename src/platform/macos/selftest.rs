@@ -28,13 +28,13 @@ use objc2_app_kit::{
 use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSPoint, NSRect, NSSize, NSString, NSTimer};
 
 use super::ax::{self, AxCache};
-use super::desk::{list_windows, window_rect, MacDesk, Screens};
-use super::overlay::Overlay;
-use super::{apply, install_app, with_app, CORNER_RADIUS};
+use super::desk::{self, list_windows, window_rect, MacDesk, Screens};
+use super::overlay::Glass;
+use super::{apply, install_app, with_app, CORNER_RADIUS, FOLLOW_SPEED};
 use crate::config::Settings;
 use crate::engine::{Engine, Mods};
 use crate::geom::{Point, Rect};
-use crate::glow::{GlowScene, Shape, ShapeKind};
+use crate::glow::{self, GlowScene, Shape, ShapeKind};
 use crate::layout::WinId;
 use crate::platform::Clock;
 use crate::update::Updater;
@@ -137,7 +137,7 @@ struct Rig {
     pid: i32,
     ax: AxCache,
     screens: Screens,
-    overlay: Option<Overlay>,
+    glass: Glass,
     clock: Clock,
 }
 
@@ -152,7 +152,36 @@ impl Rig {
             let desk = MacDesk::new(&self.ax, &self.screens, self.pid);
             f(engine, &desk, now)
         };
-        apply(cmds, &self.ax, self.overlay.as_mut(), &self.screens);
+        let (_, reorder) = apply(cmds, &self.ax, &mut self.glass, &self.screens);
+        if reorder {
+            self.restack();
+        }
+    }
+
+    fn restack(&mut self) {
+        self.glass.restack(&desk::stack(self.pid, None));
+    }
+
+    /// Is the glass of this layer on screen, covering what it should, and
+    /// directly above the frontmost of these windows?
+    fn glass_in_place(&mut self, layer: u32, windows: &[u32]) -> (bool, String) {
+        self.restack();
+        pump(self.mtm, 150);
+        let stack = desk::stack(self.pid, None);
+        let top = stack.ids.iter().map(|(w, _)| *w).find(|w| windows.contains(w));
+        let above = top.and_then(|t| self.glass.directly_above(layer, t, &stack));
+        let under = top.and_then(|t| self.glass.directly_below(layer, t, &stack));
+        let covers = self.glass.covers(layer, &self.screens);
+        let ok = above == Some(true) && covers == Some(true);
+        let mut text = format!(
+            "directly above: {above:?}, just under instead: {under:?}, covers its area: {covers:?}, floating: {}",
+            self.glass.is_floating()
+        );
+        if !ok {
+            let front: Vec<_> = stack.ids.iter().take(8).collect();
+            text.push_str(&format!("; windows {windows:?}; front of the stack {front:?}"));
+        }
+        (ok, text)
     }
 
     /// Run the engine until it has nothing more to do.
@@ -165,22 +194,23 @@ impl Rig {
             self.run(engine, |e, desk, now| e.tick(desk, now));
         }
         pump(self.mtm, 200);
+        self.restack();
     }
 
     /// Pretend the user dragged window `wid` from where it is to `to`.
-    fn drag(&mut self, engine: &mut Engine, wid: u32, to: Rect) {
+    fn drag(&mut self, engine: &mut Engine, wid: u32, to: Rect, mods: Mods) {
         let from = rect_of(wid);
         engine.drag_start(wid as WinId, from, self.clock.now());
         for i in 1..=8 {
             self.ax.with(wid, |w| w.set_frame(&Rect::lerp(&from, &to, i as f64 / 8.0).round(), false));
             pump(self.mtm, 50);
             let rect = rect_of(wid);
-            self.run(engine, |e, desk, now| e.drag_update(rect, Mods::default(), desk, now));
+            self.run(engine, |e, desk, now| e.drag_update(rect, mods, desk, now));
         }
         pump(self.mtm, 80);
         let end = rect_of(wid);
         let cursor = Point::new(end.x + end.w / 2.0, end.y + 10.0);
-        self.run(engine, |e, desk, now| e.drag_end(end, cursor, Mods::default(), desk, now));
+        self.run(engine, |e, desk, now| e.drag_end(end, cursor, mods, desk, now));
         self.settle(engine);
     }
 }
@@ -230,26 +260,12 @@ pub fn run(mtm: MainThreadMarker, report_path: Option<PathBuf>) -> i32 {
     r.check("read the screens", !screens.list.is_empty() && screens.primary_height > 0.0, format!("{:?}", screens.list));
     let work = screens.list.first().map(|s| s.visible).unwrap_or(Rect::new(0.0, 0.0, 1440.0, 900.0));
 
-    // 2. The overlay window and the outline renderer.
-    let mut overlay = Overlay::new(mtm);
-    if r.check("create the overlay window", overlay.is_some(), "") {
-        let scene = GlowScene {
-            shapes: vec![
-                Shape { rect: Rect::new(work.x + 80.0, work.y + 80.0, 400.0, 300.0), kind: ShapeKind::Solid, strength: 1.0 },
-                Shape { rect: Rect::new(work.x + 500.0, work.y + 80.0, 200.0, 300.0), kind: ShapeKind::Ghost, strength: 1.0 },
-            ],
-            blend: 40.0,
-            intensity: 1.0,
-            radius: CORNER_RADIUS,
-            scale: 1.0,
-        };
-        if let Some(o) = overlay.as_mut() {
-            o.show(&scene, &screens);
-            pump(mtm, 200);
-            o.hide();
-        }
-        r.check("draw and show an outline", true, "");
-    }
+    // 2. The glass renderer.
+    let solid = |rect| Shape { rect, kind: ShapeKind::Solid, strength: 1.0, band: 6.0 };
+    let picture = |shapes| GlowScene { shapes, links: Vec::new(), intensity: 1.0, radius: CORNER_RADIUS, scale: 1.0, still: true };
+    let drawn = glow::render(&picture(vec![solid(Rect::new(work.x + 80.0, work.y + 80.0, 400.0, 300.0))]), 2.0, None);
+    r.check("draw a pane of glass", drawn.is_some_and(|f| f.pixels.iter().any(|p| *p != 0)), "");
+    let mut glass = Glass::new(mtm);
 
     {
         let _menu = super::menu::Menu::new(mtm);
@@ -293,6 +309,36 @@ pub fn run(mtm: MainThreadMarker, report_path: Option<PathBuf>) -> i32 {
     };
     r.check("find the test windows in the window list", true, format!("ids {a} and {b}"));
 
+    // Glass directly above another application's window. Whether macOS will
+    // keep one of our windows in order among someone else's is the thing
+    // this build most needs to learn from a real Mac. It needs no
+    // permission, so it runs everywhere; and it only warns, because the app
+    // falls back to floating glass where it cannot be done.
+    // Both test windows are tried, because the answer may differ between
+    // the window in front (another application's key window) and one behind.
+    for (layer, wid) in [(9000, a), (9001, b)] {
+        let before = desk::stack(own_pid, None);
+        let in_front = before.front == Some(wid);
+        let probe = picture(vec![solid(rect_of(wid))]);
+        glass.show(layer, &probe, &[wid as WinId], &screens);
+        glass.restack(&before);
+        pump(mtm, 400);
+        let stack = desk::stack(own_pid, None);
+        let above = glass.directly_above(layer, wid, &stack);
+        let under = glass.directly_below(layer, wid, &stack);
+        let front: Vec<_> = stack.ids.iter().take(8).collect();
+        r.soft(
+            if in_front {
+                "glass can be kept directly above another app's window (the one in front)"
+            } else {
+                "glass can be kept directly above another app's window (one further back)"
+            },
+            above == Some(true),
+            format!("above: {above:?}, just under instead: {under:?}; window {wid}; front of the stack {front:?}"),
+        );
+        glass.hide(layer);
+    }
+
     // 4. Accessibility. Everything after this moves windows.
     let trusted = ax::trusted(false);
     r.note(format!("accessibility permission: {trusted}"));
@@ -301,7 +347,7 @@ pub fn run(mtm: MainThreadMarker, report_path: Option<PathBuf>) -> i32 {
         return finish(r, report_path, kids);
     }
 
-    let mut rig = Rig { mtm, pid: own_pid, ax: AxCache::default(), screens, overlay, clock: Clock::new() };
+    let mut rig = Rig { mtm, pid: own_pid, ax: AxCache::default(), screens, glass, clock: Clock::new() };
     for w in &listed {
         rig.ax.note(w.id, w.pid);
     }
@@ -327,9 +373,10 @@ pub fn run(mtm: MainThreadMarker, report_path: Option<PathBuf>) -> i32 {
 
     // 6. Snap B onto A's right edge.
     let settings = Settings { animate: false, ..Settings::default() };
-    let mut engine = Engine::new(settings.engine_config(CORNER_RADIUS));
+    let mut engine = Engine::new(settings.engine_config(CORNER_RADIUS, FOLLOW_SPEED));
     let gap = settings.gap;
-    rig.drag(&mut engine, b, Rect::new(a_home.right() + 12.0, b_home.y, b_home.w, b_home.h));
+    let none = Mods::default();
+    rig.drag(&mut engine, b, Rect::new(a_home.right() + 12.0, b_home.y, b_home.w, b_home.h), none);
     let (ra, rb) = (rect_of(a), rect_of(b));
     let grouped = engine.groups().len() == 1 && engine.groups()[0].len() == 2;
     r.check("dropping B beside A makes a group", grouped, format!("{} groups", engine.groups().len()));
@@ -338,32 +385,62 @@ pub fn run(mtm: MainThreadMarker, report_path: Option<PathBuf>) -> i32 {
     let fitted = (rb.h - ra.h).abs() <= 2.0 && (rb.y - ra.y).abs() <= 2.0 && (rb.x - (ra.right() + gap)).abs() <= 2.0;
     r.check("B took A's height and sits one gap to its right", fitted, format!("A {ra:?} B {rb:?}"));
 
-    // 7. Drag A: the group moves as one.
+    // The group's standing frame of glass. Whether one of our windows can
+    // be kept in order among another app's is the thing this build most
+    // needs to learn from a real Mac, so it is reported but does not fail
+    // the build: the app falls back to floating glass where it cannot.
+    let gid = engine.groups().first().map(|g| g.id).unwrap_or(0);
+    let (ok, text) = rig.glass_in_place(gid, &[a, b]);
+    r.soft("the group has a frame of glass directly above its windows", ok, text);
+
+    // 7. Drag A: the group moves as one, and the frame with it.
     let before_b = rect_of(b);
     let to = rect_of(a).translate(30.0, 24.0);
-    rig.drag(&mut engine, a, to);
+    let (_, moves_before) = rig.glass.counts(gid);
+    rig.drag(&mut engine, a, to, none);
     let after_b = rect_of(b);
     let followed = (after_b.x - before_b.x - 30.0).abs() <= 2.0 && (after_b.y - before_b.y - 24.0).abs() <= 2.0;
     r.check("moving A carries B along", followed, format!("B went from {before_b:?} to {after_b:?}"));
+    let (ok, text) = rig.glass_in_place(gid, &[a, b]);
+    r.soft("the frame went with the group", ok, text);
+    let (draws, moves) = rig.glass.counts(gid);
+    r.soft("the frame was carried along rather than redrawn", moves > moves_before, format!("{draws} draws, {moves} moves"));
 
     // 8. Drag the seam: widen A by 40 and B gives up 40.
     let (ra, rb) = (rect_of(a), rect_of(b));
-    rig.drag(&mut engine, a, Rect::new(ra.x, ra.y, ra.w + 40.0, ra.h));
+    rig.drag(&mut engine, a, Rect::new(ra.x, ra.y, ra.w + 40.0, ra.h), none);
     let (ra2, rb2) = (rect_of(a), rect_of(b));
     let traded = (ra2.w - ra.w - 40.0).abs() <= 2.0 && (rb2.x - rb.x - 40.0).abs() <= 2.0 && (rb.w - rb2.w - 40.0).abs() <= 2.0;
     r.check("widening A narrows B by the same amount", traded, format!("A {ra:?} -> {ra2:?}, B {rb:?} -> {rb2:?}"));
 
-    // 9. Minimize A: B follows. Restore A: B comes back.
+    // Tug B a little way out with the pull-out key held, and let go.
+    let pull = Mods { detach: true, bypass: false };
+    let home = rect_of(b);
+    rig.drag(&mut engine, b, home.translate(24.0, 14.0), pull);
+    let back = rect_of(b).approx_eq(&home, 2.0) && engine.groups().len() == 1;
+    r.check("a window tugged a little way springs back", back, format!("B {:?}, was {home:?}", rect_of(b)));
+
+    // 9. Minimize A: B follows, and the frame goes. Restore A: both return.
     rig.ax.with(a, |w| w.set_minimized(true));
     pump(mtm, 1200);
     rig.run(&mut engine, |e, _, now| e.window_minimized(a as WinId, now));
     pump(mtm, 1500);
     r.check("minimizing A minimizes B", rig.ax.with(b, |w| w.is_minimized()) == Some(true), "");
+    r.check("the frame goes when the group is minimized", rig.glass.covers(gid, &rig.screens).is_none(), "");
     rig.ax.with(a, |w| w.set_minimized(false));
     pump(mtm, 1200);
     rig.run(&mut engine, |e, _, now| e.window_restored(a as WinId, now));
     pump(mtm, 1500);
     r.check("restoring A restores B", rig.ax.with(b, |w| w.is_minimized()) == Some(false), "");
+    rig.settle(&mut engine);
+    let (ok, text) = rig.glass_in_place(gid, &[a, b]);
+    r.soft("the frame comes back with the group", ok, text);
+
+    // Pull B right out.
+    let from = rect_of(b);
+    rig.drag(&mut engine, b, from.translate(260.0, 120.0), pull);
+    r.check("a window pulled far out tears free", engine.groups().is_empty(), format!("{} groups", engine.groups().len()));
+    r.check("and the frame goes with the group", rig.glass.covers(gid, &rig.screens).is_none(), "");
 
     // 10. The whole app, driven by real mouse events. This is the only step
     //     that exercises the mouse monitor. It warns instead of failing,

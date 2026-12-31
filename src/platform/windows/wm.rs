@@ -74,6 +74,11 @@ pub fn visible_rect(hwnd: HWND) -> Option<Rect> {
     visible_win_rect(hwnd).map(|r| to_rect(&r))
 }
 
+/// The window's whole rectangle as Windows reports it.
+pub fn outer(hwnd: HWND) -> Option<Rect> {
+    outer_rect(hwnd).map(|r| to_rect(&r))
+}
+
 fn is_cloaked(hwnd: HWND) -> bool {
     let mut cloaked: u32 = 0;
     let ok = unsafe {
@@ -183,6 +188,50 @@ pub fn exists(hwnd: HWND) -> bool {
 /// Still exists but has been hidden, as apps do when they close to the tray.
 pub fn is_hidden(hwnd: HWND) -> bool {
     unsafe { !IsWindowVisible(hwnd).as_bool() }
+}
+
+/// Is this window actually on show: there, not minimized, not hidden, and
+/// not away on another virtual desktop?
+pub fn on_show(hwnd: HWND) -> bool {
+    exists(hwnd) && unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() } && !is_cloaked(hwnd)
+}
+
+/// Is this window set to stay in front of ordinary windows?
+pub fn is_topmost(hwnd: HWND) -> bool {
+    styles(hwnd).1 & WS_EX_TOPMOST.0 != 0
+}
+
+/// For diagnostics: the windows in front of this one, nearest first, with
+/// their class and whether each is always-on-top and visible.
+pub fn in_front_of(hwnd: HWND, limit: usize) -> String {
+    use windows::Win32::UI::WindowsAndMessaging::GW_HWNDPREV;
+    let mut out = String::new();
+    let mut at = hwnd;
+    for _ in 0..limit {
+        let Ok(prev) = (unsafe { GetWindow(at, GW_HWNDPREV) }) else { break };
+        if prev.is_invalid() {
+            break;
+        }
+        let visible = unsafe { IsWindowVisible(prev).as_bool() };
+        out.push_str(&format!(
+            " <{:#x} {}{}{}>",
+            prev.0 as usize,
+            class_name(prev),
+            if is_topmost(prev) { " pinned" } else { "" },
+            if visible { "" } else { " hidden" }
+        ));
+        at = prev;
+    }
+    out
+}
+
+/// Whichever of these windows is frontmost.
+pub fn highest(list: &[HWND]) -> Option<HWND> {
+    match list {
+        [] => None,
+        [only] => Some(*only),
+        _ => top_level().into_iter().find(|h| list.contains(h)),
+    }
 }
 
 thread_local! {

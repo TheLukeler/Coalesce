@@ -14,6 +14,7 @@ pub const ID_GLOW: u32 = 11;
 pub const ID_ANIMATE: u32 = 12;
 pub const ID_GROUP_MIN: u32 = 13;
 pub const ID_GROUP_RAISE: u32 = 14;
+pub const ID_FRAME: u32 = 15;
 pub const ID_UNGROUP: u32 = 20;
 pub const ID_LOGIN: u32 = 30;
 pub const ID_UPDATE: u32 = 31;
@@ -105,7 +106,8 @@ impl Menu {
         let mut checks = Vec::new();
         for (id, title) in [
             (ID_ENABLED, "Snap Windows Together"),
-            (ID_GLOW, "Liquid Outline"),
+            (ID_GLOW, "Liquid Glass"),
+            (ID_FRAME, "Keep a Glass Frame Round Groups"),
             (ID_ANIMATE, "Animate Windows"),
             (ID_GROUP_MIN, "Minimize a Group Together"),
             (ID_GROUP_RAISE, "Bring a Group Forward Together"),

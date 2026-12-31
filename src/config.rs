@@ -16,8 +16,10 @@ pub const REPO: &str = "TheLukeler/Coalesce";
 pub struct Settings {
     /// Master switch for snapping.
     pub enabled: bool,
-    /// The liquid outline.
+    /// The liquid glass: outlines that reach for each other, bridges, frames.
     pub glow: bool,
+    /// Keep a frame of glass standing round every group.
+    pub frame: bool,
     /// Glide windows into place rather than jumping.
     pub animate: bool,
     /// Minimizing one window of a group minimizes all of it.
@@ -39,11 +41,12 @@ impl Default for Settings {
         Self {
             enabled: true,
             glow: true,
+            frame: true,
             animate: true,
             group_minimize: true,
             group_raise: true,
-            gap: 8.0,
-            snap_distance: 28.0,
+            gap: 12.0,
+            snap_distance: 40.0,
             launch_at_login: None,
             auto_update: true,
         }
@@ -91,16 +94,20 @@ impl Settings {
     }
 
     /// `corner_radius` is how round this system draws its window corners.
-    pub fn engine_config(&self, corner_radius: f64) -> EngineConfig {
+    /// `follow_speed` is how fast a group can be dragged on this system
+    /// before its frame is better faded than shown trailing behind.
+    pub fn engine_config(&self, corner_radius: f64, follow_speed: f64) -> EngineConfig {
         EngineConfig {
             enabled: self.enabled,
             gap: self.gap,
             snap_distance: self.snap_distance,
             animate: self.animate,
             glow: self.glow,
+            frame: self.frame,
             group_minimize: self.group_minimize,
             group_raise: self.group_raise,
             corner_radius,
+            follow_speed,
             ..EngineConfig::default()
         }
     }
@@ -131,8 +138,8 @@ mod tests {
     fn unknown_and_missing_fields_fall_back_to_defaults() {
         let s: Settings = serde_json::from_str(r#"{"glow": false, "something_new": 3}"#).unwrap();
         assert!(!s.glow);
-        assert!(s.enabled);
-        assert_eq!(s.gap, 8.0);
+        assert!(s.enabled && s.frame);
+        assert_eq!(s.gap, 12.0);
         assert_eq!(s.launch_at_login, None);
     }
 

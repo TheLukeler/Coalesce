@@ -23,14 +23,16 @@ use objc2::runtime::AnyObject;
 use objc2::MainThreadMarker;
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSApplication, NSApplicationActivationPolicy, NSEvent,
-    NSEventMask, NSEventType, NSWorkspace,
+    NSEventMask, NSEventType, NSWorkspace, NSWorkspaceActiveSpaceDidChangeNotification,
+    NSWorkspaceDidActivateApplicationNotification, NSWorkspaceDidHideApplicationNotification,
+    NSWorkspaceDidUnhideApplicationNotification,
 };
-use objc2_foundation::{NSString, NSTimer, NSURL};
+use objc2_foundation::{NSNotification, NSString, NSTimer, NSURL};
 
 use self::ax::AxCache;
 use self::desk::{list_windows, window_rect, Listed, MacDesk, Screens};
 use self::menu::Menu;
-use self::overlay::Overlay;
+use self::overlay::Glass;
 use super::Clock;
 use crate::config::{Settings, VERSION};
 use crate::engine::{Command, Engine};
@@ -38,8 +40,23 @@ use crate::glow::GlowScene;
 use crate::layout::WinId;
 use crate::update::Updater;
 
-/// How round macOS draws window corners, in points.
+/// How round macOS draws window corners, in points. From macOS 26 they are
+/// rounder, and not all alike; this is the smaller of the sizes it uses.
 const CORNER_RADIUS: f64 = 10.0;
+const CORNER_RADIUS_26: f64 = 16.0;
+/// How fast, in points a second, a group can be dragged before its frame is
+/// faded rather than shown trailing behind the windows. Moving another
+/// app's window is slower here than on Windows.
+const FOLLOW_SPEED: f64 = 800.0;
+
+fn corner_radius() -> f64 {
+    let version = objc2_foundation::NSProcessInfo::processInfo().operatingSystemVersion();
+    if version.majorVersion >= 26 {
+        CORNER_RADIUS_26
+    } else {
+        CORNER_RADIUS
+    }
+}
 const IDLE_SECONDS: f64 = 0.3;
 const TICK_SECONDS: f64 = 1.0 / 60.0;
 
@@ -71,7 +88,8 @@ struct App {
     settings: Settings,
     ax: AxCache,
     screens: Screens,
-    overlay: Option<Overlay>,
+    glass: Glass,
+    corner_radius: f64,
     menu: Menu,
     press: Option<Press>,
     tick_timer: Option<Retained<NSTimer>>,
@@ -96,9 +114,13 @@ fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
 }
 
 /// Carry out the engine's commands. Returns the window that was brought to
-/// the front, if any.
-fn apply(cmds: Vec<Command>, ax: &AxCache, overlay: Option<&mut Overlay>, screens: &Screens) -> Option<u32> {
-    let mut glow: Option<Option<GlowScene>> = None;
+/// the front, if any, and whether the glass now needs putting back in order
+/// among the windows on screen.
+fn apply(cmds: Vec<Command>, ax: &AxCache, glass: &mut Glass, screens: &Screens) -> (Option<u32>, bool) {
+    // Several pictures of the same layer can arrive in one batch; only the
+    // last of each is worth drawing. Their order is kept, because new glass
+    // is meant to go up before old glass comes down.
+    let mut pictures: Vec<(u32, Option<GlowScene>, Vec<WinId>)> = Vec::new();
     let mut raised = None;
     for cmd in cmds {
         match cmd {
@@ -122,17 +144,20 @@ fn apply(cmds: Vec<Command>, ax: &AxCache, overlay: Option<&mut Overlay>, screen
                 ax.with(leader as u32, |w| w.raise());
                 raised = Some(leader as u32);
             }
-            // Several outline updates can arrive in one batch; draw the last.
-            Command::Glow(scene) => glow = Some(scene),
+            Command::Glass { layer, scene, above } => {
+                pictures.retain(|(l, _, _)| *l != layer);
+                pictures.push((layer, scene, above));
+            }
         }
     }
-    if let (Some(scene), Some(overlay)) = (glow, overlay) {
+    let mut reorder = raised.is_some();
+    for (layer, scene, above) in pictures {
         match scene {
-            Some(scene) => overlay.show(&scene, screens),
-            None => overlay.hide(),
+            Some(scene) => reorder |= glass.show(layer, &scene, &above, screens),
+            None => glass.hide(layer),
         }
     }
-    raised
+    (raised, reorder)
 }
 
 impl App {
@@ -148,6 +173,7 @@ impl App {
         if !self.trusted {
             return;
         }
+        self.glass.clicked();
         if self.engine.is_dragging() {
             // The end of the last drag never reached us. Close it off.
             let cmds = self.engine.drag_cancel(self.now());
@@ -241,9 +267,29 @@ impl App {
     // ------------------------------------------------------------------
 
     fn execute(&mut self, cmds: Vec<Command>) {
-        if let Some(leader) = apply(cmds, &self.ax, self.overlay.as_mut(), &self.screens) {
+        if cmds.is_empty() {
+            return;
+        }
+        let (raised, reorder) = apply(cmds, &self.ax, &mut self.glass, &self.screens);
+        if let Some(leader) = raised {
             self.front = Some(leader);
         }
+        if reorder {
+            self.restack_glass();
+        }
+    }
+
+    /// Put every picture of glass back in its place among the windows on
+    /// screen, and hide those whose windows are not there to be seen.
+    fn restack_glass(&mut self) {
+        if self.glass.is_empty() {
+            return;
+        }
+        let dragging = match self.press.as_ref().map(|p| p.state) {
+            Some(PressState::Dragging(id)) => Some(id),
+            _ => None,
+        };
+        self.glass.restack(&desk::stack(self.pid, dragging));
     }
 
     /// Run the fast timer only while something is animating or being dragged.
@@ -335,6 +381,7 @@ impl App {
         let desk = MacDesk::new(&self.ax, &self.screens, self.pid);
         let cmds = self.engine.validate(&desk, now);
         self.execute(cmds);
+        self.restack_glass();
     }
 
     /// The slow timer. Returns true when Accessibility has just been granted,
@@ -425,6 +472,7 @@ impl App {
         let s = &self.settings;
         self.menu.set_check(menu::ID_ENABLED, s.enabled);
         self.menu.set_check(menu::ID_GLOW, s.glow);
+        self.menu.set_check(menu::ID_FRAME, s.frame);
         self.menu.set_check(menu::ID_ANIMATE, s.animate);
         self.menu.set_check(menu::ID_GROUP_MIN, s.group_minimize);
         self.menu.set_check(menu::ID_GROUP_RAISE, s.group_raise);
@@ -436,6 +484,7 @@ impl App {
         match id {
             menu::ID_ENABLED => self.settings.enabled = !self.settings.enabled,
             menu::ID_GLOW => self.settings.glow = !self.settings.glow,
+            menu::ID_FRAME => self.settings.frame = !self.settings.frame,
             menu::ID_ANIMATE => self.settings.animate = !self.settings.animate,
             menu::ID_GROUP_MIN => self.settings.group_minimize = !self.settings.group_minimize,
             menu::ID_GROUP_RAISE => self.settings.group_raise = !self.settings.group_raise,
@@ -458,7 +507,9 @@ impl App {
             _ => {}
         }
         self.settings.save();
-        self.engine.set_config(self.settings.engine_config(CORNER_RADIUS));
+        self.engine.set_config(self.settings.engine_config(self.corner_radius, FOLLOW_SPEED));
+        let cmds = self.engine.refresh(self.now());
+        self.execute(cmds);
         self.refresh_menu();
         self.sync_timer();
     }
@@ -550,14 +601,16 @@ fn ask_about_login(mtm: MainThreadMarker) {
 /// reachable from the callbacks.
 fn install_app(mtm: MainThreadMarker, settings: &Settings, updater: &Updater) {
     let trusted = ax::trusted(false);
+    let corner_radius = corner_radius();
     let mut state = App {
         mtm,
         pid: std::process::id() as i32,
         clock: Clock::new(),
-        engine: Engine::new(settings.engine_config(CORNER_RADIUS)),
+        engine: Engine::new(settings.engine_config(corner_radius, FOLLOW_SPEED)),
         ax: AxCache::default(),
         screens: Screens::read(mtm),
-        overlay: Overlay::new(mtm),
+        glass: Glass::new(mtm),
+        corner_radius,
         menu: Menu::new(mtm),
         press: None,
         tick_timer: None,
@@ -568,9 +621,6 @@ fn install_app(mtm: MainThreadMarker, settings: &Settings, updater: &Updater) {
         status_text: String::new(),
         settings: settings.clone(),
     };
-    if state.overlay.is_none() {
-        crate::log!("could not create the overlay window; the outline will not show");
-    }
     state.refresh_menu();
     if trusted {
         state.start_watching();
@@ -631,6 +681,30 @@ pub fn run() -> i32 {
         }
     });
     let _idle_timer = unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(IDLE_SECONDS, true, &idle) };
+
+    // Things that change which windows are on show, or their order, without
+    // a mouse press of ours to give them away: another Space, an app hidden
+    // or brought forward. Look at the groups and their glass straight away.
+    let look = RcBlock::new(|_: NonNull<NSNotification>| {
+        with_app(|app| {
+            if app.trusted && app.press.is_none() {
+                app.health_check();
+                app.sync_timer();
+            }
+        });
+    });
+    let center = NSWorkspace::sharedWorkspace().notificationCenter();
+    let _watchers: Vec<_> = unsafe {
+        [
+            NSWorkspaceActiveSpaceDidChangeNotification,
+            NSWorkspaceDidActivateApplicationNotification,
+            NSWorkspaceDidHideApplicationNotification,
+            NSWorkspaceDidUnhideApplicationNotification,
+        ]
+        .into_iter()
+        .map(|name| center.addObserverForName_object_queue_usingBlock(Some(name), None, None, &look))
+        .collect()
+    };
 
     // Say hello once the run loop is going.
     let hello = RcBlock::new(|_: NonNull<NSTimer>| greet());

@@ -8,7 +8,9 @@ pub mod tray;
 pub mod wm;
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::OnceLock;
 
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
@@ -89,6 +91,9 @@ struct App {
     /// A grouped window moved without anyone dragging it (a keyboard
     /// shortcut, its own program): look at the groups again soon.
     nudged: bool,
+    /// Where each grouped window was at the last look, to tell when one has
+    /// moved.
+    seen: HashMap<WinId, crate::geom::Rect>,
     move_hook: Option<HWINEVENTHOOK>,
     hooks: Vec<HWINEVENTHOOK>,
     ticking: bool,
@@ -112,6 +117,14 @@ fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
     })
 }
 
+/// Was the app started with COALESCE_TRACE set, to log every window event?
+/// Asked once: the answer is wanted on every event, of which there are
+/// hundreds a second while the mouse is moving.
+pub(crate) fn tracing() -> bool {
+    static TRACING: OnceLock<bool> = OnceLock::new();
+    *TRACING.get_or_init(|| std::env::var_os("COALESCE_TRACE").is_some())
+}
+
 fn hook(first: u32, last: u32) -> Option<HWINEVENTHOOK> {
     let h = unsafe {
         SetWinEventHook(first, last, None, Some(on_win_event), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS)
@@ -133,7 +146,7 @@ unsafe extern "system" fn on_win_event(
     _thread: u32,
     _time: u32,
 ) {
-    if std::env::var_os("COALESCE_TRACE").is_some() && event != EVENT_OBJECT_LOCATIONCHANGE {
+    if event != EVENT_OBJECT_LOCATIONCHANGE && tracing() {
         crate::log!("TRACE event {event:#06x} hwnd {:#x} obj {id_object} child {id_child}", hwnd.0 as isize);
     }
     // Only events about a window itself, not its caret, cursor or controls.
@@ -191,8 +204,6 @@ impl App {
             EVENT_OBJECT_LOCATIONCHANGE => {
                 if self.drag == Some(hwnd) {
                     self.drag_moved();
-                } else if self.drag.is_none() && self.engine.group_of(id).is_some() && !self.engine.is_settling(id) {
-                    self.nudged = true;
                 }
             }
             // A window went to, or came back from, another virtual desktop.
@@ -244,16 +255,33 @@ impl App {
         self.sync_move_hook();
     }
 
-    /// Position changes are noisy system-wide, so only listen for them while
-    /// something is being dragged or there are groups whose frames have to
-    /// keep up with their windows.
+    /// Position changes are noisy system-wide (every movement of the mouse
+    /// is one), so only listen for them while something is being dragged.
     fn sync_move_hook(&mut self) {
-        let want = self.drag.is_some() || !self.engine.groups().is_empty();
+        let want = self.drag.is_some();
         if want && self.move_hook.is_none() {
             self.move_hook = hook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE);
         } else if !want {
             self.unhook_moves();
         }
+    }
+
+    /// Has a grouped window moved since the last look, other than by our
+    /// own doing? There are only ever a few grouped windows, so looking at
+    /// them ten times a second costs next to nothing, where listening for
+    /// every position change on the system would not.
+    fn grouped_window_moved(&mut self) -> bool {
+        let ids = self.engine.grouped_ids();
+        self.seen.retain(|id, _| ids.contains(id));
+        let mut moved = false;
+        for id in ids {
+            let Some(now) = wm::visible_rect(hwnd_of(id)) else { continue };
+            let before = self.seen.insert(id, now);
+            if before.is_some_and(|b| !b.approx_eq(&now, 0.5)) && !self.engine.is_settling(id) {
+                moved = true;
+            }
+        }
+        moved
     }
 
     fn drag_moved(&mut self) {
@@ -373,6 +401,7 @@ impl App {
                 // With the button up, a grouped window that moved was moved
                 // by something other than a drag. Catch up with it now
                 // rather than at the next routine check.
+                self.nudged |= self.grouped_window_moved();
                 if self.nudged && self.drag.is_none() && !wm::primary_button_down() {
                     self.nudged = false;
                     self.check_groups();
@@ -642,6 +671,7 @@ fn start_app(settings: &Settings, updater: &Updater, quiet: bool) -> Option<HWND
         watch: None,
         watch_spent: false,
         nudged: false,
+        seen: HashMap::new(),
         move_hook: None,
         hooks: [
             (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
@@ -651,7 +681,7 @@ fn start_app(settings: &Settings, updater: &Updater, quiet: bool) -> Option<HWND
             (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
         ]
         .into_iter()
-        .chain(std::env::var_os("COALESCE_TRACE").map(|_| (0x0001, 0x7FFF_FFFF)))
+        .chain(tracing().then_some((0x0001, 0x7FFF_FFFF)))
         .filter_map(|(a, b)| hook(a, b))
         .collect(),
         ticking: false,

@@ -292,7 +292,7 @@ impl Overlay {
                 _ => HWND_TOP,
             };
             let result = SetWindowPos(self.hwnd, Some(after), 0, 0, 0, 0, flags);
-            if std::env::var_os("COALESCE_TRACE").is_some() {
+            if super::tracing() {
                 crate::log!(
                     "TRACE stack {:#x} above {:#x} (pinned {pinned}) after {:#x}: {result:?}; now in front of it:{}",
                     self.hwnd.0 as usize,

@@ -420,7 +420,6 @@ pub fn run(report_path: Option<PathBuf>) -> i32 {
             unsafe {
                 let _ = SetForegroundWindow(b);
             }
-            let main_raw = main.0 as isize;
             let grab = Point::new(b_home.x + b_home.w / 2.0, b_home.y + 12.0 * scale);
             let drop_at = Point::new(grab.x - (b_home.x - (a_home.right() + 10.0)), grab.y);
             let driver = std::thread::spawn(move || {
@@ -437,13 +436,14 @@ pub fn run(report_path: Option<PathBuf>) -> i32 {
                 }
                 sleep(350);
                 mouse(MOUSEEVENTF_LEFTUP, None);
-                sleep(1800);
-                unsafe {
-                    let _ = PostMessageW(Some(HWND(main_raw as *mut core::ffi::c_void)), WM_CLOSE, WPARAM(0), LPARAM(0));
-                }
             });
-            message_loop();
+            // Stand in for the app's message loop while the mouse does its
+            // work, and for a while after so that everything comes to rest.
+            while !driver.is_finished() {
+                pump(40);
+            }
             let _ = driver.join();
+            pump(1800);
             let outcome = with_app(|app| {
                 let groups = app.engine.groups().len();
                 let (ok, text) = layout_matches(&app.engine);
@@ -453,6 +453,24 @@ pub fn run(report_path: Option<PathBuf>) -> i32 {
                 });
                 (groups, ok, text, framed)
             });
+            // Then move B the way a keyboard shortcut or its own program
+            // would, with no drag for Windows to announce. The app finds out
+            // by looking at its grouped windows, and B leaves the group.
+            let grouped = outcome.as_ref().is_some_and(|o| o.0 == 1);
+            let before = rect_of(b);
+            wm::set_frame(b, &before.translate(180.0 * scale, 90.0 * scale));
+            let started = Instant::now();
+            let mut noticed = None;
+            while started.elapsed() < Duration::from_millis(2500) && noticed.is_none() {
+                pump(20);
+                if with_app(|app| app.engine.groups().is_empty()) == Some(true) {
+                    noticed = Some(started.elapsed());
+                }
+            }
+            unsafe {
+                let _ = PostMessageW(Some(main), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            message_loop();
             stop_app();
             let moved = !rect_of(b).approx_eq(&b_home, 4.0);
             r.soft("real mouse input moved window B", moved, format!("B is at {:?}", rect_of(b)));
@@ -462,6 +480,14 @@ pub fn run(report_path: Option<PathBuf>) -> i32 {
                     r.soft("windows are where the engine put them after a real drag", groups == 1 && ok, text);
                     let (ok, text) = framed.unwrap_or((false, "no group to frame".into()));
                     r.soft("the running app keeps a frame of glass on that group", ok, text);
+                    r.soft(
+                        "a grouped window moved without a drag is noticed and leaves its group",
+                        grouped && noticed.is_some(),
+                        match noticed {
+                            Some(t) => format!("after {} ms", t.as_millis()),
+                            None => "not within 2.5 s".into(),
+                        },
+                    );
                 }
                 None => r.soft("read the app state after the mouse test", false, ""),
             }

@@ -155,7 +155,7 @@ impl Updater {
         }
         let this = self.clone();
         let spawned = std::thread::Builder::new().name("update-check".into()).spawn(move || {
-            let result = net::check_and_stage();
+            let result = net::check_and_stage(VERSION);
             match &result {
                 Ok(Some(s)) => crate::log!("update {} downloaded to {}", s.version, s.path.display()),
                 Ok(None) => crate::log!("update check: {VERSION} is current"),
@@ -176,6 +176,14 @@ impl Updater {
     pub fn check_in_background(&self) {
         self.set(UpdateState::UpToDate);
     }
+}
+
+/// Run one update check right now, on this thread, as if the running app
+/// were version `current`. Used by the self-tests to exercise the real
+/// download path (TLS, redirects, checksum) against the real releases.
+#[cfg(any(windows, target_os = "macos"))]
+pub fn check_now(current: &str) -> Result<Option<Staged>, String> {
+    net::check_and_stage(current)
 }
 
 /// Where downloads are kept until they are installed.
@@ -206,7 +214,9 @@ mod net {
             .new_agent()
     }
 
-    pub fn check_and_stage() -> Result<Option<Staged>, String> {
+    /// Ask for the latest release and, if it is newer than `current`,
+    /// download and verify it.
+    pub fn check_and_stage(current: &str) -> Result<Option<Staged>, String> {
         let agent = agent();
         let text = agent
             .get(manifest_url())
@@ -216,7 +226,7 @@ mod net {
             .read_to_string()
             .map_err(|e| format!("manifest body: {e}"))?;
         let manifest: Manifest = serde_json::from_str(&text).map_err(|e| format!("manifest json: {e}"))?;
-        let Some(asset) = pick(&manifest, VERSION, PLATFORM_KEY) else { return Ok(None) };
+        let Some(asset) = pick(&manifest, current, PLATFORM_KEY) else { return Ok(None) };
 
         let name = asset.url.rsplit('/').next().unwrap_or("update.bin");
         let safe: String = name

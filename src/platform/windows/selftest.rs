@@ -414,3 +414,44 @@ fn finish(mut r: Report, path: Option<PathBuf>, mut kids: Vec<Child>) -> i32 {
         1
     }
 }
+
+/// `--self-test-update <file>`: behave as though `<file>` were a freshly
+/// downloaded newer version, and install it over this running program. The
+/// build then checks that the replacement started and the old copy is gone.
+pub fn update_swap(staged: Option<PathBuf>) -> i32 {
+    let Some(path) = staged else {
+        crate::log!("self-test: no file given to --self-test-update");
+        return 1;
+    };
+    let staged = crate::update::Staged { version: "9.9.9".into(), path };
+    match super::install::apply_update(&staged) {
+        Ok(()) => {
+            crate::log!("self-test: update applied, the new copy has been started");
+            0
+        }
+        Err(e) => {
+            crate::log!("self-test: update failed: {e}");
+            1
+        }
+    }
+}
+
+/// `--self-test-fetch`: run the real update check against the real releases,
+/// pretending to be an old version so that the latest one counts as new.
+pub fn fetch() -> i32 {
+    match crate::update::check_now("0.0.0") {
+        Ok(Some(s)) => {
+            let size = std::fs::metadata(&s.path).map(|m| m.len()).unwrap_or(0);
+            crate::log!("self-test: fetched version {} ({size} bytes, checksum verified)", s.version);
+            0
+        }
+        Ok(None) => {
+            crate::log!("self-test: no release is published for this platform yet");
+            0
+        }
+        Err(e) => {
+            crate::log!("self-test: update check failed: {e}");
+            1
+        }
+    }
+}

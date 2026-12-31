@@ -50,6 +50,38 @@ jobs:
           $log = Join-Path $env:APPDATA "Coalesce\coalesce.log"
           if (Test-Path $log) { Write-Host "--- log ---"; Get-Content $log -Tail 80 }
           if ($p.ExitCode -ne 0) { exit 1 }
+      - name: Update test (replace itself and restart)
+        shell: pwsh
+        timeout-minutes: 3
+        run: |
+          $exe = "target\x86_64-pc-windows-msvc\release\coalesce.exe"
+          $dir = Join-Path $env:RUNNER_TEMP "swap"
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          Copy-Item $exe "$dir\Coalesce.exe"
+          Copy-Item $exe "$dir\staged.exe"
+          $env:COALESCE_PORTABLE = "1"
+          $log = Join-Path $env:APPDATA "Coalesce\coalesce.log"
+          if (Test-Path $log) { Remove-Item $log }
+          $p = Start-Process "$dir\Coalesce.exe" -ArgumentList "--self-test-update", "`"$dir\staged.exe`"" -PassThru
+          $p.WaitForExit(30000) | Out-Null
+          Start-Sleep -Seconds 8
+          if (Test-Path $log) { Get-Content $log }
+          $started = (Test-Path $log) -and (Select-String -Path $log -Pattern "starting \(--updated 9.9.9\)" -Quiet)
+          Get-Process Coalesce -ErrorAction SilentlyContinue | Stop-Process -Force
+          if (-not $started) { Write-Host "the updated copy never started"; exit 1 }
+          if (Test-Path "$dir\Coalesce.old.exe") { Write-Host "the old copy was left behind"; exit 1 }
+          Write-Host "update swap: ok"
+      - name: Update download test (soft until a release exists)
+        shell: pwsh
+        continue-on-error: true
+        timeout-minutes: 3
+        run: |
+          $exe = "target\x86_64-pc-windows-msvc\release\coalesce.exe"
+          $log = Join-Path $env:APPDATA "Coalesce\coalesce.log"
+          $p = Start-Process $exe -ArgumentList "--self-test-fetch" -PassThru
+          $p.WaitForExit(150000) | Out-Null
+          if (Test-Path $log) { Get-Content $log -Tail 4 }
+          exit $p.ExitCode
       - name: Collect
         shell: pwsh
         run: |
@@ -95,6 +127,25 @@ jobs:
           echo "--- log ---"
           tail -n 80 "$HOME/Library/Application Support/Coalesce/coalesce.log" 2>/dev/null || true
           exit $status
+      - name: Update test (replace itself and restart)
+        timeout-minutes: 3
+        run: |
+          SWAP="$RUNNER_TEMP/swap"
+          rm -rf "$SWAP" && mkdir -p "$SWAP"
+          ditto dist/Coalesce.app "$SWAP/Coalesce.app"
+          LOG="$HOME/Library/Application Support/Coalesce/coalesce.log"
+          rm -f "$LOG"
+          "$SWAP/Coalesce.app/Contents/MacOS/Coalesce" --self-test-update "$PWD/dist/Coalesce-mac.zip"
+          sleep 10
+          cat "$LOG" || true
+          pkill -x Coalesce || true
+          grep -q "starting (--updated 9.9.9)" "$LOG" || { echo "the updated copy never started"; exit 1; }
+          test ! -e "$SWAP/.Coalesce-previous.app" || { echo "the old copy was left behind"; exit 1; }
+          echo "update swap: ok"
+      - name: Update download test (soft until a release exists)
+        continue-on-error: true
+        timeout-minutes: 3
+        run: dist/Coalesce.app/Contents/MacOS/Coalesce --self-test-fetch
       - uses: actions/upload-artifact@v4
         with:
           name: macos

@@ -148,6 +148,11 @@ impl App {
         if !self.trusted {
             return;
         }
+        if self.engine.is_dragging() {
+            // The end of the last drag never reached us. Close it off.
+            let cmds = self.engine.drag_cancel(self.now());
+            self.execute(cmds);
+        }
         let before = list_windows(self.pid);
         for w in &before {
             self.ax.note(w.id, w.pid);
@@ -588,6 +593,12 @@ pub fn run() -> i32 {
     }
     if let Some(i) = args.iter().position(|a| a == "--self-test") {
         return selftest::run(mtm, args.get(i + 1).map(std::path::PathBuf::from));
+    }
+    if let Some(i) = args.iter().position(|a| a == "--self-test-update") {
+        return selftest::update_swap(args.get(i + 1).map(std::path::PathBuf::from));
+    }
+    if args.iter().any(|a| a == "--self-test-fetch") {
+        return selftest::fetch();
     }
     let updated = args.iter().any(|a| a == "--updated");
     let Some(_instance) = install::single_instance(updated) else {

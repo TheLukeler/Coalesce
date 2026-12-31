@@ -450,6 +450,27 @@ impl Engine {
         out
     }
 
+    /// Abandon a drag whose end was never reported. Whatever the group looked
+    /// like at that moment is made final, and nothing snaps.
+    pub fn drag_cancel(&mut self, now: f64) -> Vec<Command> {
+        self.advance(now);
+        let mut out = Vec::new();
+        let Some(drag) = self.drag.take() else { return out };
+        self.glow.target = 0.0;
+        if let DragMode::GroupMove(gid) | DragMode::GroupResize(gid) = drag.mode {
+            if let Some(i) = self.group_index(gid) {
+                for (m, r) in self.groups[i].layout() {
+                    if m != drag.id {
+                        out.push(Command::SetFrame { id: m, rect: r, last: true });
+                    }
+                }
+                self.touch(gid);
+            }
+        }
+        self.push_glow(&mut out);
+        out
+    }
+
     fn follow_move(&mut self, gid: u32, id: WinId, rect: Rect, last: bool, out: &mut Vec<Command>) {
         let Some(i) = self.group_index(gid) else { return };
         let Some(expected) = self.groups[i].rect_of(id) else { return };
@@ -1264,6 +1285,26 @@ pub(crate) mod tests {
         let c = e.drag_end(r, Point::new(915.0, 200.0), Mods::default(), &desk, 0.032);
         assert!(c.is_empty(), "{c:?}");
         assert!(e.groups().is_empty());
+    }
+
+    #[test]
+    fn a_drag_that_never_ends_can_be_cancelled() {
+        let (mut e, desk, mut t) = video_setup();
+        e.drag_start(1, desk.rect(1), t);
+        let moved = desk.rect(1).translate(40.0, 0.0);
+        desk.set(1, moved);
+        t += 0.016;
+        let c = e.drag_update(moved, Mods::default(), &desk, t);
+        desk.apply(&c);
+        assert!(e.is_dragging());
+        let c = e.drag_cancel(t);
+        desk.apply(&c);
+        settle(&mut e, &desk, &mut t);
+        assert!(!e.is_dragging());
+        // The group stayed whole and followed as far as the drag got.
+        assert_eq!(e.groups()[0].len(), 3);
+        assert_eq!(desk.rect(2).x, 948.0);
+        assert!(e.drag_cancel(t).is_empty());
     }
 
     #[test]

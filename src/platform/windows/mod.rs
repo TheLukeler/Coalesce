@@ -656,6 +656,12 @@ pub fn run() -> i32 {
     if let Some(i) = args.iter().position(|a| a == "--self-test") {
         return selftest::run(args.get(i + 1).map(std::path::PathBuf::from));
     }
+    if let Some(i) = args.iter().position(|a| a == "--self-test-update") {
+        return selftest::update_swap(args.get(i + 1).map(std::path::PathBuf::from));
+    }
+    if args.iter().any(|a| a == "--self-test-fetch") {
+        return selftest::fetch();
+    }
     if args.iter().any(|a| a == "--uninstall") {
         install::uninstall();
         unsafe {

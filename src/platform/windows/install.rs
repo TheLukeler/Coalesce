@@ -247,9 +247,14 @@ pub enum Installed {
     Handed,
 }
 
+/// Run from wherever the .exe is, without installing. For testing.
+pub fn portable(args: &[String]) -> bool {
+    args.iter().any(|a| a == "--portable") || std::env::var_os("COALESCE_PORTABLE").is_some()
+}
+
 /// If this .exe is not the installed one, install it and hand over.
 pub fn ensure_installed(args: &[String]) -> Installed {
-    if args.iter().any(|a| a == "--portable") {
+    if portable(args) {
         return Installed::Here;
     }
     let (Ok(current), Some(target)) = (std::env::current_exe(), installed_exe()) else {
@@ -324,7 +329,10 @@ pub fn cleanup() {
 pub fn apply_update(staged: &Staged) -> std::io::Result<()> {
     let current = std::env::current_exe()?;
     replace_file(&staged.path, &current)?;
-    register_uninstaller(&current);
+    if installed_exe().is_some_and(|i| same_file(&i, &current)) {
+        // Keep the version shown in Windows' list of installed apps current.
+        register_uninstaller(&current);
+    }
     Command::new(&current)
         .args(["--updated", &staged.version])
         .creation_flags(DETACHED_PROCESS)

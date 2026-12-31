@@ -12,8 +12,10 @@
 //!
 //! Environment, for tuning the look:
 //!   COALESCE_SIM_BG=file.png     use this picture as the wallpaper
-//!   COALESCE_SIM_ONLY=90,200     only write these frames
+//!   COALESCE_SIM_ONLY=90,200-260 only write these frames
 //!   COALESCE_SIM_LAG=0           show everything at once instead
+//!   COALESCE_SIM_FPS=240         frames per second of the script (60);
+//!                                played back at 60 this is slow motion
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -29,6 +31,7 @@ use coalesce::snap::WindowInfo;
 
 const W: usize = 1600;
 const H: usize = 1000;
+/// Frames per second unless COALESCE_SIM_FPS says otherwise.
 const FPS: f64 = 60.0;
 
 struct Win {
@@ -375,10 +378,21 @@ fn main() {
     let scale: f64 = args.next().and_then(|s| s.parse().ok()).unwrap_or(1.0);
     std::fs::create_dir_all(&out).expect("output dir");
     let s = scale;
-    let only: Option<Vec<usize>> = std::env::var("COALESCE_SIM_ONLY")
-        .ok()
-        .map(|v| v.split(',').filter_map(|n| n.trim().parse().ok()).collect());
+    // Single frames and ranges of them: "90,200-260".
+    let only: Option<Vec<(usize, usize)>> = std::env::var("COALESCE_SIM_ONLY").ok().map(|v| {
+        v.split(',')
+            .filter_map(|part| {
+                let (a, b) = part.trim().split_once('-').unwrap_or((part.trim(), part.trim()));
+                Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
+            })
+            .collect()
+    });
     let lag = std::env::var("COALESCE_SIM_LAG").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1);
+    let fps = std::env::var("COALESCE_SIM_FPS")
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|f| *f >= 1.0)
+        .unwrap_or(FPS);
 
     let dark = |id, rect| Win { id, rect, body: [0.12, 0.12, 0.13], bar: [0.16, 0.16, 0.17], dark: true, minimized: false };
     let desk = Desk {
@@ -446,10 +460,13 @@ fn main() {
     let mut active: Option<(usize, Rect, Point)> = None;
     let mut cursor = Point::new(900.0, 520.0);
     let mut waiting: std::collections::VecDeque<Vec<Command>> = std::collections::VecDeque::new();
-    let frames = (total * FPS) as usize;
+    let frames = (total * fps).round() as usize;
+    // The cursor eases toward its next drag at the same pace whatever the
+    // frame rate.
+    let ease = 1.0 - (1.0f64 - 0.09).powf(FPS / fps);
 
     for n in 0..frames {
-        let t = n as f64 / FPS;
+        let t = n as f64 / fps;
         let mut cmds = Vec::new();
 
         if let Some((bi, from, grab)) = active {
@@ -479,8 +496,7 @@ fn main() {
         } else if let Some(next) = beats.iter().find(|b| b.start > t) {
             // Ease the cursor toward where the next drag will begin.
             let goal = grab_point(next.kind, &desk.rect(next.id), s);
-            let k = 0.09;
-            cursor = Point::new(cursor.x + (goal.x - cursor.x) * k, cursor.y + (goal.y - cursor.y) * k);
+            cursor = Point::new(cursor.x + (goal.x - cursor.x) * ease, cursor.y + (goal.y - cursor.y) * ease);
         }
 
         if engine.wants_ticks() {
@@ -492,7 +508,7 @@ fn main() {
             desk.apply(&waiting.pop_front().unwrap());
         }
 
-        if only.as_ref().is_some_and(|o| !o.contains(&n)) {
+        if only.as_ref().is_some_and(|o| !o.iter().any(|(a, b)| (*a..=*b).contains(&n))) {
             continue;
         }
         let mut canvas = Canvas { px: bg.px.clone() };

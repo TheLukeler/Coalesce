@@ -73,6 +73,50 @@ jobs:
           if (-not $started) { Write-Host "the updated copy never started"; exit 1 }
           if (Test-Path "$dir\Coalesce.old.exe") { Write-Host "the old copy was left behind"; exit 1 }
           Write-Host "update swap: ok"
+      - name: Crash test (fall over on purpose, come back)
+        shell: pwsh
+        timeout-minutes: 3
+        run: |
+          $exe = "target\x86_64-pc-windows-msvc\release\coalesce.exe"
+          $dir = Join-Path $env:RUNNER_TEMP "crash"
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          Copy-Item $exe "$dir\Coalesce.exe"
+          $log = Join-Path $env:APPDATA "Coalesce\coalesce.log"
+          if (Test-Path $log) { Remove-Item $log }
+          $p = Start-Process "$dir\Coalesce.exe" -ArgumentList "--self-test-crash" -PassThru
+          $p.WaitForExit(20000) | Out-Null
+          Start-Sleep -Seconds 6
+          if (Test-Path $log) { Get-Content $log }
+          $back = (Test-Path $log) -and (Select-String -Path $log -Pattern "starting \(--background --restarted" -Quiet)
+          $running = Get-Process Coalesce -ErrorAction SilentlyContinue
+          $running | Stop-Process -Force
+          if (-not $back) { Write-Host "the app did not start again after falling over"; exit 1 }
+          if (-not $running) { Write-Host "the copy that was started is not running"; exit 1 }
+          Write-Host "crash recovery: ok"
+      - name: Install test (installs itself, registers to start at sign-in)
+        shell: pwsh
+        timeout-minutes: 3
+        run: |
+          $exe = "target\x86_64-pc-windows-msvc\release\coalesce.exe"
+          $setup = Join-Path $env:RUNNER_TEMP "Coalesce-setup.exe"
+          Copy-Item $exe $setup
+          $log = Join-Path $env:APPDATA "Coalesce\coalesce.log"
+          if (Test-Path $log) { Remove-Item $log }
+          Remove-Item (Join-Path $env:APPDATA "Coalesce\settings.json") -ErrorAction SilentlyContinue
+          # Run it the way a person would: no arguments, from a download folder.
+          $p = Start-Process $setup -PassThru
+          $p.WaitForExit(30000) | Out-Null
+          Start-Sleep -Seconds 6
+          if (Test-Path $log) { Get-Content $log }
+          $installed = Join-Path $env:LOCALAPPDATA "Programs\Coalesce\Coalesce.exe"
+          $run = (Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -ErrorAction SilentlyContinue).Coalesce
+          $running = Get-Process Coalesce -ErrorAction SilentlyContinue
+          Write-Host "start at sign-in entry: $run"
+          $running | Stop-Process -Force
+          if (-not (Test-Path $installed)) { Write-Host "it did not copy itself into place"; exit 1 }
+          if (-not $run -or -not $run.Contains($installed)) { Write-Host "it did not register to start at sign-in"; exit 1 }
+          if (-not $running) { Write-Host "the installed copy is not running"; exit 1 }
+          Write-Host "install: ok"
       - name: Update download test (soft until a release exists)
         shell: pwsh
         continue-on-error: true
@@ -145,6 +189,20 @@ jobs:
           grep -q "starting (--updated 9.9.9)" "$LOG" || { echo "the updated copy never started"; exit 1; }
           test ! -e "$SWAP/.Coalesce-previous.app" || { echo "the old copy was left behind"; exit 1; }
           echo "update swap: ok"
+      - name: Crash test (fall over on purpose, come back)
+        timeout-minutes: 3
+        run: |
+          LOG="$HOME/Library/Application Support/Coalesce/coalesce.log"
+          rm -f "$LOG"
+          "$PWD/dist/Coalesce.app/Contents/MacOS/Coalesce" --self-test-crash || true
+          sleep 8
+          cat "$LOG" || true
+          up=0
+          pgrep -x Coalesce >/dev/null && up=1
+          pkill -x Coalesce || true
+          grep -q "starting (--background --restarted)" "$LOG" || { echo "the app did not start again after falling over"; exit 1; }
+          test "$up" = 1 || { echo "the copy that was started is not running"; exit 1; }
+          echo "crash recovery: ok"
       - name: Update download test (soft until a release exists)
         continue-on-error: true
         timeout-minutes: 3

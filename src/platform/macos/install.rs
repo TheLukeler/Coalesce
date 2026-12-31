@@ -35,7 +35,13 @@ fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
+/// What macOS is asked to run at login. It is the app's own program rather
+/// than `/usr/bin/open`, so that where macOS lists the things that open at
+/// login (and in the notice it shows when one is added) the item is called
+/// Coalesce, not "open". `--background` tells the app that nobody asked for
+/// it just now, so it must not put anything on screen.
 fn agent_plist(bundle: &Path) -> String {
+    let program = bundle.join("Contents/MacOS/Coalesce");
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -45,20 +51,23 @@ fn agent_plist(bundle: &Path) -> String {
     <string>{BUNDLE_ID}</string>
     <key>ProgramArguments</key>
     <array>
-        <string>/usr/bin/open</string>
-        <string>-g</string>
         <string>{}</string>
-        <string>--args</string>
         <string>--background</string>
     </array>
     <key>RunAtLoad</key>
     <true/>
+    <key>LimitLoadToSessionType</key>
+    <string>Aqua</string>
+    <key>AssociatedBundleIdentifiers</key>
+    <array>
+        <string>{BUNDLE_ID}</string>
+    </array>
     <key>ProcessType</key>
     <string>Interactive</string>
 </dict>
 </plist>
 "#,
-        xml_escape(&bundle.to_string_lossy())
+        xml_escape(&program.to_string_lossy())
     )
 }
 
@@ -76,7 +85,13 @@ pub fn set_login_item(on: bool) -> bool {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    match std::fs::write(&path, agent_plist(&bundle)) {
+    let text = agent_plist(&bundle);
+    // Already as it should be: leave the file alone, so that macOS does not
+    // take it for a new item every time the app opens.
+    if std::fs::read_to_string(&path).is_ok_and(|have| have == text) {
+        return true;
+    }
+    match std::fs::write(&path, text) {
         Ok(()) => true,
         Err(e) => {
             crate::log!("could not write {}: {e}", path.display());
@@ -90,10 +105,27 @@ pub fn login_item_enabled() -> bool {
 }
 
 /// If the app has been moved since opening at login was switched on, point
-/// the login item at where it lives now.
+/// the login item at where it lives now. Not from a temporary location,
+/// which will not be there next time.
 pub fn refresh_login_item() {
-    if login_item_enabled() {
+    if login_item_enabled() && bundle_path().is_some_and(|b| !is_translocated(&b)) {
         set_login_item(true);
+    }
+}
+
+/// Start a fresh copy of the app, without bringing anything forward. For
+/// when the running copy is about to go down. Returns whether it started.
+pub fn start_again() -> bool {
+    match bundle_path() {
+        Some(bundle) => Command::new("/usr/bin/open")
+            .args(["-n", "-g"])
+            .arg(&bundle)
+            .args(["--args", "--background", "--restarted"])
+            .spawn()
+            .is_ok(),
+        None => std::env::current_exe()
+            .ok()
+            .is_some_and(|exe| Command::new(exe).args(["--background", "--restarted"]).spawn().is_ok()),
     }
 }
 
@@ -207,7 +239,10 @@ mod tests {
     #[test]
     fn login_item_points_at_the_bundle_and_escapes_it() {
         let text = agent_plist(Path::new("/Applications/Tools & Toys/Coalesce.app"));
-        assert!(text.contains("<string>/Applications/Tools &amp; Toys/Coalesce.app</string>"));
+        // The app's own program, so macOS lists the item under its name.
+        assert!(text.contains("<string>/Applications/Tools &amp; Toys/Coalesce.app/Contents/MacOS/Coalesce</string>"));
+        assert!(text.contains("<string>--background</string>"));
+        assert!(!text.contains("/usr/bin/open"));
         assert!(text.contains("<string>com.thelukeler.coalesce</string>"));
         assert!(text.contains("<key>RunAtLoad</key>"));
     }

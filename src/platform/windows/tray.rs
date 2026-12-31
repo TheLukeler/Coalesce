@@ -83,6 +83,21 @@ fn make_icon() -> HICON {
     }
 }
 
+/// Take the icon of the main window `hwnd` away without the [`Tray`] that put
+/// it there. For when the app is going down in a hurry and cannot reach it;
+/// an icon left behind would sit in the notification area until pointed at.
+pub fn remove_for(hwnd: HWND) {
+    let data = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_ID,
+        ..Default::default()
+    };
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_DELETE, &data);
+    }
+}
+
 impl Tray {
     /// `visible` is false only for the self-test, which has no need of an icon.
     pub fn new(hwnd: HWND, visible: bool) -> Tray {

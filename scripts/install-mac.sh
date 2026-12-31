@@ -35,3 +35,5 @@ xattr -dr com.apple.quarantine "$DEST/Coalesce.app" 2>/dev/null || true
 
 open "$DEST/Coalesce.app"
 echo "Coalesce is installed in $DEST and running. Look for its icon in the menu bar."
+echo "The first time, macOS asks you to allow it under Accessibility. After that"
+echo "there is nothing to do: it opens when you log in and keeps itself up to date."

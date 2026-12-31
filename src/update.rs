@@ -3,6 +3,10 @@
 //! checked against the manifest, and the platform layer swaps it in and
 //! restarts. All of it happens off the main thread so the app is usable at
 //! once, online or not.
+//!
+//! The app opens at login and then runs for days, so it also looks again
+//! later: soon after a check that failed (at login the network is often not
+//! up yet), and a few times a day after that.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -137,7 +141,9 @@ impl Updater {
             UpdateState::Idle => format!("Version {VERSION}"),
             UpdateState::Checking => format!("Version {VERSION} (checking for updates…)"),
             UpdateState::UpToDate => format!("Version {VERSION} (up to date)"),
-            UpdateState::Ready(s) => format!("Installing version {}…", s.version),
+            UpdateState::Ready(s) => {
+                format!("Version {} is ready: it installs once no windows are grouped", s.version)
+            }
             UpdateState::Failed(_) => format!("Version {VERSION} (update check failed)"),
         }
     }
@@ -175,6 +181,55 @@ impl Updater {
     #[cfg(not(any(windows, target_os = "macos")))]
     pub fn check_in_background(&self) {
         self.set(UpdateState::UpToDate);
+    }
+}
+
+/// How long between routine checks while the app keeps running.
+pub const CHECK_EVERY: f64 = 6.0 * 3600.0;
+/// How soon to try again after a check that failed. Doubles each time it
+/// fails again, up to about half an hour.
+const RETRY_AFTER: f64 = 120.0;
+
+/// Decides when to look for an update again. Times are in seconds on
+/// whatever clock the caller uses.
+pub struct Schedule {
+    next: f64,
+    failures: u32,
+    /// The failure now showing has already been counted.
+    counted: bool,
+}
+
+impl Schedule {
+    /// For an app that has just opened and started its first check at `now`.
+    pub fn started(now: f64) -> Self {
+        Self { next: now + CHECK_EVERY, failures: 0, counted: false }
+    }
+
+    /// Is it time to check again? Call this now and then with the updater's
+    /// state; when it says yes, start a check.
+    pub fn due(&mut self, now: f64, state: &UpdateState) -> bool {
+        match state {
+            // Busy, or holding a download that only needs installing.
+            UpdateState::Checking | UpdateState::Ready(_) => return false,
+            UpdateState::Failed(_) => {
+                if !self.counted {
+                    self.counted = true;
+                    let wait = RETRY_AFTER * f64::from(1u32 << self.failures.min(4));
+                    self.failures += 1;
+                    self.next = self.next.min(now + wait);
+                }
+            }
+            UpdateState::Idle | UpdateState::UpToDate => {
+                self.failures = 0;
+                self.counted = false;
+            }
+        }
+        if now < self.next {
+            return false;
+        }
+        self.next = now + CHECK_EVERY;
+        self.counted = false;
+        true
     }
 }
 
@@ -324,6 +379,57 @@ mod tests {
         assert_eq!(m.version, "0.3.1");
         assert_eq!(m.assets["macos-universal"].size, 123);
         assert!(pick(&m, "0.3.0", "macos-universal").is_some());
+    }
+
+    #[test]
+    fn a_failed_check_is_tried_again_soon_and_then_less_often() {
+        let failed = UpdateState::Failed("offline".into());
+        let mut s = Schedule::started(0.0);
+        // The check made on opening is still running, then fails: the
+        // network was not up yet.
+        assert!(!s.due(1.0, &UpdateState::Checking));
+        assert!(!s.due(5.0, &failed));
+        assert!(!s.due(100.0, &failed));
+        // Two minutes after the failure was noticed it is time to try again.
+        assert!(s.due(126.0, &failed));
+        // That one fails too: the next wait is twice as long, and so on.
+        assert!(!s.due(130.0, &UpdateState::Checking));
+        assert!(!s.due(140.0, &failed));
+        assert!(!s.due(140.0 + 239.0, &failed));
+        assert!(s.due(140.0 + 241.0, &failed));
+        let mut t = 400.0;
+        let mut waits = Vec::new();
+        for _ in 0..6 {
+            assert!(!s.due(t, &failed));
+            let from = t;
+            while !s.due(t, &failed) {
+                t += 1.0;
+            }
+            waits.push(t - from);
+            t += 1.0;
+        }
+        assert_eq!(waits, vec![480.0, 960.0, 1920.0, 1920.0, 1920.0, 1920.0]);
+    }
+
+    #[test]
+    fn a_running_app_looks_again_a_few_times_a_day() {
+        let mut s = Schedule::started(10.0);
+        assert!(!s.due(60.0, &UpdateState::UpToDate));
+        assert!(!s.due(10.0 + CHECK_EVERY - 1.0, &UpdateState::UpToDate));
+        assert!(s.due(10.0 + CHECK_EVERY, &UpdateState::UpToDate));
+        // Having just asked, it does not ask again straight away.
+        assert!(!s.due(11.0 + CHECK_EVERY, &UpdateState::Checking));
+        assert!(!s.due(12.0 + CHECK_EVERY, &UpdateState::UpToDate));
+        // A success after failures starts the count afresh.
+        let failed = UpdateState::Failed("offline".into());
+        assert!(!s.due(20.0 + CHECK_EVERY, &failed));
+        assert!(s.due(20.0 + CHECK_EVERY + 120.0, &failed));
+        assert!(!s.due(21.0 + CHECK_EVERY + 120.0, &UpdateState::UpToDate));
+        assert!(!s.due(30.0 + CHECK_EVERY + 120.0, &failed));
+        assert!(s.due(30.0 + CHECK_EVERY + 240.0, &failed));
+        // A download waiting to be installed needs no further checks.
+        let ready = UpdateState::Ready(Staged { version: "0.2.0".into(), path: "x".into() });
+        assert!(!s.due(1.0e9, &ready));
     }
 
     #[test]

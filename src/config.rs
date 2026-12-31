@@ -30,7 +30,8 @@ pub struct Settings {
     pub gap: f64,
     /// How close two edges must come to snap.
     pub snap_distance: f64,
-    /// None until the user has been asked.
+    /// None until the first run, which switches it on without asking. After
+    /// that it records what the switch in the menu was last set to.
     pub launch_at_login: Option<bool>,
     /// Check for a new version every time the app opens.
     pub auto_update: bool,

@@ -17,7 +17,7 @@ curl -fsSL https://raw.githubusercontent.com/TheLukeler/Coalesce/main/scripts/in
 The first time it opens, macOS asks you to allow Coalesce under
 **System Settings > Privacy & Security > Accessibility**. That permission is
 what lets any app move and resize other apps' windows. Coalesce starts working
-the moment you switch it on.
+the moment you switch it on, and that is the only thing it ever asks.
 
 **Windows** (10 or 11). Paste this into PowerShell:
 
@@ -31,6 +31,30 @@ run it. Windows will say it does not recognise the app, because the .exe is
 not code-signed: choose **More info**, then **Run anyway**. Either way the app
 copies itself into your own Programs folder (no administrator rights), adds a
 Start menu entry, and lives in the notification area by the clock.
+
+### After that, nothing
+
+Coalesce has no window. It starts by itself when you sign in, sits behind a
+small icon (menu bar on a Mac, notification area on Windows) and keeps itself
+up to date. On Windows it shows one small notification the first time it
+runs, to say it is there. On a Mac the permission request is the only thing
+it shows, though macOS adds a notice of its own that Coalesce can now run in
+the background. It does not ask whether to start at login: it does, and the
+switch to stop it is in its menu.
+
+If a Mac ever takes the Accessibility permission away, the menu bar icon
+turns into a warning sign and the menu gains a shortcut to the setting.
+Coalesce does not put a message on screen when macOS opens it at login.
+
+If it ever crashes, it starts itself again without a word. If the fresh copy
+crashes too within two minutes it stays down until it is next opened, and the
+log says why.
+
+### Removing it
+
+**Windows:** Settings > Apps > Installed apps > Coalesce > Uninstall.
+**Mac:** switch off **Open at Login** in its menu, choose **Quit Coalesce**,
+and drag Coalesce from Applications to the Trash.
 
 ## Use
 
@@ -67,7 +91,12 @@ the log file.
 
 Coalesce checks for a new version every time it opens. If there is one it
 downloads it, checks the file against the SHA-256 published with the release,
-swaps itself, and restarts. There is nothing to click.
+swaps itself, and restarts. There is nothing to click and nothing is shown.
+
+Because it opens at login and then runs for days, it also looks again every
+six hours, and within a couple of minutes if a check failed (at login the
+network is often not up yet). Restarting forgets which windows are grouped,
+so a downloaded update waits for a moment when none are.
 
 ## Limits
 
@@ -111,7 +140,9 @@ runs `--self-test`, which opens two real windows and snaps, moves, resizes,
 tugs, tears apart and minimizes them through the real code, and fails the
 build if a window ends up anywhere other than where it was meant to. It also
 checks that each group's glass is on screen, covers what it should and sits
-directly above its windows.
+directly above its windows. Further steps make the app replace itself with
+an "update" and restart, fall over on purpose and come back, and on Windows
+install itself and register to start at sign-in.
 
 Pushing a tag such as `v0.2.0` (matching the version in `Cargo.toml`)
 publishes a release. Installed copies pick it up the next time they open.

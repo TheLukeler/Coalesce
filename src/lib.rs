@@ -8,5 +8,6 @@ pub mod icon;
 pub mod layout;
 pub mod log;
 pub mod platform;
+pub mod recover;
 pub mod snap;
 pub mod update;

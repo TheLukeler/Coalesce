@@ -50,8 +50,9 @@ impl MenuTarget {
 }
 
 pub struct Menu {
+    mtm: MainThreadMarker,
     /// Kept alive for as long as the item should stay in the menu bar.
-    _item: Retained<NSStatusItem>,
+    item: Retained<NSStatusItem>,
     _target: Retained<MenuTarget>,
     status: Retained<NSMenuItem>,
     permission: Retained<NSMenuItem>,
@@ -73,24 +74,38 @@ fn item(mtm: MainThreadMarker, title: &str, id: u32, target: &MenuTarget) -> Ret
     item
 }
 
+/// Put the app's symbol in the menu bar, or a warning sign while the app
+/// cannot do its job.
+fn set_icon(item: &NSStatusItem, mtm: MainThreadMarker, warning: bool) {
+    let Some(button) = item.button(mtm) else { return };
+    let (name, description, fallback) = if warning {
+        ("exclamationmark.triangle", "Coalesce needs permission", "⚠")
+    } else {
+        ("rectangle.split.2x1", "Coalesce", "◫")
+    };
+    let symbol = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+        &NSString::from_str(name),
+        Some(&NSString::from_str(description)),
+    );
+    match symbol {
+        Some(image) => {
+            // A template image follows the menu bar's light or dark look.
+            image.setTemplate(true);
+            button.setImage(Some(&image));
+            button.setTitle(&NSString::from_str(""));
+        }
+        None => {
+            button.setImage(None);
+            button.setTitle(&NSString::from_str(fallback));
+        }
+    }
+}
+
 impl Menu {
     pub fn new(mtm: MainThreadMarker) -> Menu {
         let target = MenuTarget::new(mtm);
         let status_item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
-        if let Some(button) = status_item.button(mtm) {
-            let symbol = NSImage::imageWithSystemSymbolName_accessibilityDescription(
-                &NSString::from_str("rectangle.split.2x1"),
-                Some(&NSString::from_str("Coalesce")),
-            );
-            match symbol {
-                Some(image) => {
-                    // A template image follows the menu bar's light or dark look.
-                    image.setTemplate(true);
-                    button.setImage(Some(&image));
-                }
-                None => button.setTitle(&NSString::from_str("◫")),
-            }
-        }
+        set_icon(&status_item, mtm, false);
 
         let menu = NSMenu::new(mtm);
         menu.setAutoenablesItems(false);
@@ -129,7 +144,7 @@ impl Menu {
         menu.addItem(&item(mtm, "Quit Coalesce", ID_QUIT, &target));
 
         status_item.setMenu(Some(&menu));
-        Menu { _item: status_item, _target: target, status, permission, checks }
+        Menu { mtm, item: status_item, _target: target, status, permission, checks }
     }
 
     /// The greyed line at the top: version and update state.
@@ -143,8 +158,13 @@ impl Menu {
         }
     }
 
-    /// Show the shortcut to Accessibility settings while permission is missing.
+    /// While permission is missing, show the shortcut to Accessibility
+    /// settings and turn the icon into a warning sign: the app is otherwise
+    /// silent, and this is how it says it is not working.
     pub fn set_permission_needed(&self, needed: bool) {
-        self.permission.setHidden(!needed);
+        if self.permission.isHidden() == needed {
+            self.permission.setHidden(!needed);
+            set_icon(&self.item, self.mtm, needed);
+        }
     }
 }

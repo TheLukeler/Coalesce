@@ -249,7 +249,21 @@ pub enum Installed {
 
 /// Run from wherever the .exe is, without installing. For testing.
 pub fn portable(args: &[String]) -> bool {
-    args.iter().any(|a| a == "--portable") || std::env::var_os("COALESCE_PORTABLE").is_some()
+    args.iter().any(|a| a == "--portable" || a == "--self-test-crash")
+        || std::env::var_os("COALESCE_PORTABLE").is_some()
+}
+
+/// Start a fresh copy of this program, as Windows would at sign-in. For when
+/// the running copy is about to go down. Returns whether it was started.
+pub fn start_again() -> bool {
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut command = Command::new(exe);
+    command.args(["--background", "--restarted"]);
+    if portable(&args) {
+        command.arg("--portable");
+    }
+    command.creation_flags(DETACHED_PROCESS).spawn().is_ok()
 }
 
 /// If this .exe is not the installed one, install it and hand over.

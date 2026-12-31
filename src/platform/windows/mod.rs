@@ -8,11 +8,12 @@ pub mod tray;
 pub mod wm;
 
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicIsize, Ordering};
 
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId, TerminateProcess};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -20,14 +21,13 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, KillTimer,
-    MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetTimer,
+    MessageBoxW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetTimer,
     TranslateMessage, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_LOCATIONCHANGE,
     EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND,
     EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND,
-    EVENT_SYSTEM_MOVESIZESTART, IDYES, MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND, MB_TOPMOST,
-    MB_YESNO, MSG, SW_SHOWNORMAL, WINDOW_EX_STYLE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
-    WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER,
-    WNDCLASSEXW, WS_OVERLAPPED,
+    EVENT_SYSTEM_MOVESIZESTART, MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND, MSG, SW_SHOWNORMAL,
+    WINDOW_EX_STYLE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_CONTEXTMENU,
+    WM_DESTROY, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_OVERLAPPED,
 };
 
 use self::overlay::Glass;
@@ -38,13 +38,17 @@ use crate::config::{Settings, VERSION};
 use crate::engine::{Command, Engine, Mods};
 use crate::glow::GlowScene;
 use crate::layout::WinId;
-use crate::update::Updater;
+use crate::update::{Schedule, Updater};
 
 const TIMER_TICK: usize = 1;
 const TIMER_IDLE: usize = 2;
 const TIMER_WATCH: usize = 3;
-/// Posted to ourselves to show the first-run greeting once the loop is running.
-const WM_WELCOME: u32 = WM_APP + 2;
+/// Only set by `--self-test-crash`: time to fall over on purpose.
+const TIMER_CRASH: usize = 4;
+
+/// The hidden main window, for the one place that cannot reach the app's
+/// state: the handler that runs if the app falls over.
+static MAIN_WINDOW: AtomicIsize = AtomicIsize::new(0);
 
 const ID_ENABLED: u32 = 10;
 const ID_GLOW: u32 = 11;
@@ -89,6 +93,8 @@ struct App {
     hooks: Vec<HWINEVENTHOOK>,
     ticking: bool,
     updater: Updater,
+    /// When to look for an update again while the app keeps running.
+    update_schedule: Schedule,
     taskbar_created: u32,
 }
 
@@ -382,6 +388,7 @@ impl App {
                 self.execute(cmds);
             }
             TIMER_IDLE => self.on_idle(),
+            TIMER_CRASH => panic!("self-test: falling over on purpose"),
             _ => {}
         }
         self.sync_timers();
@@ -390,7 +397,12 @@ impl App {
     /// Twice a second: install a finished update, and notice anything that
     /// happened to grouped windows without an event telling us.
     fn on_idle(&mut self) {
-        if self.drag.is_none() {
+        if self.settings.auto_update && self.update_schedule.due(self.now(), &self.updater.state()) {
+            self.updater.check_in_background();
+        }
+        // Restarting forgets which windows are grouped, so an update waits
+        // for a moment when none are. On opening there never are any.
+        if self.drag.is_none() && self.engine.groups().is_empty() {
             if let Some(staged) = self.updater.take_ready() {
                 match install::apply_update(&staged) {
                     Ok(()) => {
@@ -520,10 +532,6 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
             }
             LRESULT(0)
         }
-        WM_WELCOME => {
-            welcome(hwnd, wparam.0 != 0);
-            LRESULT(0)
-        }
         WM_CLOSE => {
             unsafe {
                 let _ = DestroyWindow(hwnd);
@@ -559,30 +567,21 @@ fn show_help(hwnd: HWND) {
     }
 }
 
-/// First run: say where the app lives and ask about starting at sign-in.
-fn welcome(hwnd: HWND, ask_autostart: bool) {
-    if !ask_autostart {
-        return;
-    }
-    let text = format!(
-        "Coalesce is running. Its icon is in the notification area at the right end of the taskbar \
-         (you may need to click the ^ arrow to see it).\n\n{}\n\n\
-         Start Coalesce automatically when you sign in to Windows?",
-        super::help_text("Alt", "Shift")
-    );
-    let answer = unsafe {
-        MessageBoxW(
-            Some(hwnd),
-            &HSTRING::from(text),
-            w!("Coalesce"),
-            MB_YESNO | MB_ICONINFORMATION | MB_SETFOREGROUND | MB_TOPMOST,
-        )
-    };
-    let on = answer == IDYES;
-    install::set_autostart(on);
+/// The very first run: from now on start with Windows, and say once, in a
+/// small notification that needs no answer, that the app is there. After
+/// this it never speaks unless asked.
+fn first_run() {
+    install::set_autostart(true);
+    let on = install::autostart_enabled();
+    crate::log!("first run: start at sign-in {}", if on { "registered" } else { "could not be registered" });
     with_app(|app| {
         app.settings.launch_at_login = Some(on);
         app.settings.save();
+        app.tray.balloon(
+            "Coalesce is running",
+            "Drag a window against another and let go: they snap together. \
+             Coalesce starts with Windows and stays out of the way here by the clock.",
+        );
     });
 }
 
@@ -657,10 +656,14 @@ fn start_app(settings: &Settings, updater: &Updater, quiet: bool) -> Option<HWND
         .collect(),
         ticking: false,
         updater: updater.clone(),
+        update_schedule: Schedule::started(0.0),
         taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
         settings: settings.clone(),
     };
     APP.with(|cell| *cell.borrow_mut() = Some(app));
+    if !quiet {
+        MAIN_WINDOW.store(hwnd.0 as isize, Ordering::Relaxed);
+    }
     unsafe {
         SetTimer(Some(hwnd), TIMER_IDLE, 500, None);
         SetTimer(Some(hwnd), TIMER_WATCH, 100, None);
@@ -730,24 +733,50 @@ pub fn run() -> i32 {
     if let install::Installed::Handed = install::ensure_installed(&args) {
         return 0;
     }
-    let handover = args.iter().any(|a| a == "--installed" || a == "--updated");
+    let handover = args.iter().any(|a| a == "--installed" || a == "--updated" || a == "--restarted");
     let Some(_instance) = install::acquire_single_instance(handover) else {
         crate::log!("already running; exiting");
         return 0;
     };
     install::cleanup();
 
+    // From here on this is the app itself, which runs unseen. If it ever
+    // falls over it takes its icon away, starts a fresh copy and leaves
+    // quietly, rather than lying dead where nobody would notice.
+    let crash_test = args.iter().any(|a| a == "--self-test-crash");
+    if crash_test {
+        crate::recover::forget();
+    }
+    std::panic::set_hook(Box::new(|info| {
+        crate::log!("panic: {info}");
+        let hwnd = MAIN_WINDOW.load(Ordering::Relaxed);
+        if hwnd != 0 {
+            tray::remove_for(HWND(hwnd as *mut core::ffi::c_void));
+        }
+        crate::recover::after_crash(install::start_again);
+        // Go at once. An orderly exit would run clean-up code in a program
+        // that is no longer in a fit state for it, and letting the panic
+        // run its course would end in Windows reporting a crash.
+        unsafe {
+            let _ = TerminateProcess(GetCurrentProcess(), 1);
+        }
+        std::process::exit(1);
+    }));
+
     let settings = Settings::load();
     let updater = Updater::new();
     let Some(hwnd) = start_app(&settings, &updater, false) else { return 1 };
-
-    if let Some(i) = args.iter().position(|a| a == "--updated") {
-        let version = args.get(i + 1).cloned().unwrap_or_else(|| VERSION.to_string());
-        with_app(|app| app.tray.balloon("Coalesce was updated", &format!("Now running version {version}.")));
+    if crash_test {
+        unsafe {
+            SetTimer(Some(hwnd), TIMER_CRASH, 1500, None);
+        }
     }
-    unsafe {
-        let first_run = settings.launch_at_login.is_none();
-        let _ = PostMessageW(Some(hwnd), WM_WELCOME, WPARAM(first_run as usize), LPARAM(0));
+
+    // Nothing is shown on opening: not at sign-in, and not after an update,
+    // which the log and the version in the menu record. A copy run from
+    // where it is, for testing, does not register itself to start either.
+    if settings.launch_at_login.is_none() && !install::portable(&args) {
+        first_run();
     }
     if settings.auto_update {
         updater.check_in_background();

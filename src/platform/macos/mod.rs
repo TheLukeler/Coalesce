@@ -38,7 +38,7 @@ use crate::config::{Settings, VERSION};
 use crate::engine::{Command, Engine};
 use crate::glow::GlowScene;
 use crate::layout::WinId;
-use crate::update::Updater;
+use crate::update::{Schedule, Updater};
 
 /// How round macOS draws window corners, in points. From macOS 26 they are
 /// rounder, and not all alike; this is the smaller of the sizes it uses.
@@ -95,6 +95,8 @@ struct App {
     tick_timer: Option<Retained<NSTimer>>,
     monitor: Option<Retained<AnyObject>>,
     updater: Updater,
+    /// When to look for an update again while the app keeps running.
+    update_schedule: Schedule,
     trusted: bool,
     front: Option<u32>,
     status_text: String,
@@ -406,8 +408,13 @@ impl App {
             }
         }
 
+        if self.settings.auto_update && self.update_schedule.due(self.now(), &self.updater.state()) {
+            self.updater.check_in_background();
+        }
         let dragging = matches!(self.press.as_ref().map(|p| p.state), Some(PressState::Dragging(_)));
-        if !dragging {
+        // Restarting forgets which windows are grouped, so an update waits
+        // for a moment when none are. On opening there never are any.
+        if !dragging && self.engine.groups().is_empty() {
             if let Some(staged) = self.updater.take_ready() {
                 match install::apply_update(&staged) {
                     Ok(()) => {
@@ -467,6 +474,25 @@ impl App {
     // ------------------------------------------------------------------
     // Menu
     // ------------------------------------------------------------------
+
+    /// The first time the app is able to work, arrange for it to open at
+    /// login from then on. Nobody is asked and nothing is announced; there
+    /// is a switch for it in the menu.
+    fn open_at_login_by_default(&mut self) {
+        if self.settings.launch_at_login.is_some() || !self.trusted {
+            return;
+        }
+        // Only from a place the app will still be in next time.
+        let Some(bundle) = install::bundle_path() else { return };
+        if install::is_translocated(&bundle) {
+            return;
+        }
+        let on = install::set_login_item(true);
+        crate::log!("first run: open at login {}", if on { "switched on" } else { "could not be switched on" });
+        self.settings.launch_at_login = Some(on);
+        self.settings.save();
+        self.refresh_menu();
+    }
 
     fn refresh_menu(&self) {
         let s = &self.settings;
@@ -557,18 +583,23 @@ fn request_permission() {
     }
 }
 
-/// First launch: explain the one permission the app cannot work without.
+/// Shortly after the app is opened by hand: if it has not been allowed to
+/// move windows, explain the one thing it cannot work without. This is the
+/// only time the app speaks without being asked, and it never does so when
+/// macOS opens it at login.
 fn greet() {
     let Some(mtm) = MainThreadMarker::new() else { return };
     if ax::trusted(false) {
-        ask_about_login(mtm);
         return;
     }
     let choice = alert(
         mtm,
         "Allow Coalesce to move windows",
         "macOS only lets an app move and resize other apps' windows if you allow it under Accessibility.\n\n\
-         Click Continue, then switch on Coalesce in the list that opens. It starts working the moment you do.",
+         Click Continue, then switch on Coalesce in the list that opens. It starts working the moment you do: \
+         drag a window against another and let go.\n\n\
+         After that there is nothing more to do. Coalesce opens when you log in and stays out of the way in \
+         the menu bar.",
         &["Continue", "Quit"],
     );
     if choice == 1 {
@@ -576,25 +607,6 @@ fn greet() {
     } else {
         request_permission();
     }
-}
-
-fn ask_about_login(mtm: MainThreadMarker) {
-    let asked = with_app(|app| app.settings.launch_at_login.is_some()).unwrap_or(true);
-    if asked {
-        return;
-    }
-    let text = format!(
-        "Coalesce is running. Its icon is in the menu bar at the top of the screen.\n\n{}\n\n\
-         Open Coalesce automatically when you log in?",
-        super::help_text("Option (⌥)", "Shift (⇧)")
-    );
-    let yes = alert(mtm, "Coalesce is ready", &text, &["Open at Login", "Not Now"]) == 0;
-    install::set_login_item(yes);
-    with_app(|app| {
-        app.settings.launch_at_login = Some(yes);
-        app.settings.save();
-        app.refresh_menu();
-    });
 }
 
 /// Build the app's state (menu bar item, overlay, engine) and make it
@@ -616,6 +628,7 @@ fn install_app(mtm: MainThreadMarker, settings: &Settings, updater: &Updater) {
         tick_timer: None,
         monitor: None,
         updater: updater.clone(),
+        update_schedule: Schedule::started(0.0),
         trusted,
         front: None,
         status_text: String::new(),
@@ -626,6 +639,11 @@ fn install_app(mtm: MainThreadMarker, settings: &Settings, updater: &Updater) {
         state.start_watching();
     }
     APP.with(|cell| *cell.borrow_mut() = Some(state));
+}
+
+extern "C" {
+    /// Ends the process immediately.
+    fn _exit(status: i32) -> !;
 }
 
 pub fn run() -> i32 {
@@ -650,12 +668,33 @@ pub fn run() -> i32 {
     if args.iter().any(|a| a == "--self-test-fetch") {
         return selftest::fetch();
     }
-    let updated = args.iter().any(|a| a == "--updated");
-    let Some(_instance) = install::single_instance(updated) else {
+    // Started by a copy that is on its way out: give that one time to go.
+    let handover = args.iter().any(|a| a == "--updated" || a == "--restarted");
+    // `--self-test-crash` runs the app as usual and then falls over on
+    // purpose, to prove that it comes back.
+    let crash_test = args.iter().any(|a| a == "--self-test-crash");
+    // Opened by macOS at login rather than by a person.
+    let background = crash_test || args.iter().any(|a| a == "--background");
+    let Some(_instance) = install::single_instance(handover) else {
         crate::log!("already running; exiting");
         return 0;
     };
     install::cleanup();
+
+    // From here on this is the app itself, which runs unseen. If it ever
+    // falls over it starts a fresh copy and leaves quietly, rather than
+    // lying dead where nobody would notice. Leaving this way also keeps
+    // macOS from announcing that it "quit unexpectedly".
+    if crash_test {
+        crate::recover::forget();
+    }
+    std::panic::set_hook(Box::new(|info| {
+        crate::log!("panic: {info}");
+        crate::recover::after_crash(install::start_again);
+        // Go at once, without the clean-up an orderly exit would run in a
+        // program that is no longer in a fit state for it.
+        unsafe { _exit(1) }
+    }));
     install::refresh_login_item();
 
     let app = NSApplication::sharedApplication(mtm);
@@ -666,6 +705,7 @@ pub fn run() -> i32 {
     let settings = Settings::load();
     let updater = Updater::new();
     install_app(mtm, &settings, &updater);
+    with_app(|app| app.open_at_login_by_default());
     if let Some(bundle) = install::bundle_path() {
         if install::is_translocated(&bundle) {
             crate::log!("running from a temporary location; move Coalesce to Applications so it can update");
@@ -674,11 +714,12 @@ pub fn run() -> i32 {
 
     // The slow timer runs for the life of the app.
     let idle = RcBlock::new(|_: NonNull<NSTimer>| {
-        if with_app(|app| app.idle()) == Some(true) {
-            if let Some(mtm) = MainThreadMarker::new() {
-                ask_about_login(mtm);
+        with_app(|app| {
+            if app.idle() {
+                // Permission has just been given: the app works from now on.
+                app.open_at_login_by_default();
             }
-        }
+        });
     });
     let _idle_timer = unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(IDLE_SECONDS, true, &idle) };
 
@@ -706,13 +747,20 @@ pub fn run() -> i32 {
         .collect()
     };
 
-    // Say hello once the run loop is going.
+    // Opened by hand without the permission it needs: say so once the run
+    // loop is going. Opened at login, the warning sign in the menu bar has
+    // to do; nothing is ever put on screen then.
     let hello = RcBlock::new(|_: NonNull<NSTimer>| greet());
-    let _hello_timer = unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(0.4, false, &hello) };
+    let _hello_timer = (!background)
+        .then(|| unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(0.4, false, &hello) });
 
     if settings.auto_update {
         updater.check_in_background();
     }
+
+    let crash = RcBlock::new(|_: NonNull<NSTimer>| panic!("self-test: falling over on purpose"));
+    let _crash_timer = crash_test
+        .then(|| unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(1.5, false, &crash) });
 
     app.run();
     crate::log!("Coalesce exiting");

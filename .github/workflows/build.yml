@@ -45,6 +45,7 @@ jobs:
           $exe = "target\x86_64-pc-windows-msvc\release\coalesce.exe"
           $report = Join-Path $env:RUNNER_TEMP "selftest.txt"
           $p = Start-Process -FilePath $exe -ArgumentList "--self-test", "`"$report`"" -PassThru
+          $null = $p.Handle  # keep the handle so the exit code can be read later
           if (-not $p.WaitForExit(240000)) { $p.Kill(); Write-Host "self-test timed out" }
           if (Test-Path $report) { Get-Content $report } else { Write-Host "no report was written" }
           $log = Join-Path $env:APPDATA "Coalesce\coalesce.log"
@@ -63,6 +64,7 @@ jobs:
           $log = Join-Path $env:APPDATA "Coalesce\coalesce.log"
           if (Test-Path $log) { Remove-Item $log }
           $p = Start-Process "$dir\Coalesce.exe" -ArgumentList "--self-test-update", "`"$dir\staged.exe`"" -PassThru
+          $null = $p.Handle  # keep the handle so the exit code can be read later
           $p.WaitForExit(30000) | Out-Null
           Start-Sleep -Seconds 8
           if (Test-Path $log) { Get-Content $log }
@@ -79,6 +81,7 @@ jobs:
           $exe = "target\x86_64-pc-windows-msvc\release\coalesce.exe"
           $log = Join-Path $env:APPDATA "Coalesce\coalesce.log"
           $p = Start-Process $exe -ArgumentList "--self-test-fetch" -PassThru
+          $null = $p.Handle  # keep the handle so the exit code can be read later
           $p.WaitForExit(150000) | Out-Null
           if (Test-Path $log) { Get-Content $log -Tail 4 }
           exit $p.ExitCode

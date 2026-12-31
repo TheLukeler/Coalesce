@@ -1,0 +1,6 @@
+/target
+/dist
+/sim-out
+*.p12
+*.pem
+.DS_Store

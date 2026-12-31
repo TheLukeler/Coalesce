@@ -1,0 +1,155 @@
+//! Settings, kept as a small JSON file the user never has to look at.
+
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+use crate::engine::EngineConfig;
+
+pub const APP_NAME: &str = "Coalesce";
+pub const BUNDLE_ID: &str = "com.thelukeler.coalesce";
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const REPO: &str = "TheLukeler/Coalesce";
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// Master switch for snapping.
+    pub enabled: bool,
+    /// The liquid outline.
+    pub glow: bool,
+    /// Glide windows into place rather than jumping.
+    pub animate: bool,
+    /// Minimizing one window of a group minimizes all of it.
+    pub group_minimize: bool,
+    /// Clicking one window of a group brings all of it forward.
+    pub group_raise: bool,
+    /// Space between grouped windows.
+    pub gap: f64,
+    /// How close two edges must come to snap.
+    pub snap_distance: f64,
+    /// None until the user has been asked.
+    pub launch_at_login: Option<bool>,
+    /// Check for a new version every time the app opens.
+    pub auto_update: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            glow: true,
+            animate: true,
+            group_minimize: true,
+            group_raise: true,
+            gap: 8.0,
+            snap_distance: 28.0,
+            launch_at_login: None,
+            auto_update: true,
+        }
+    }
+}
+
+impl Settings {
+    pub fn path() -> PathBuf {
+        data_dir().join("settings.json")
+    }
+
+    pub fn load() -> Self {
+        std::fs::read_to_string(Self::path())
+            .ok()
+            .and_then(|s| serde_json::from_str::<Settings>(&s).ok())
+            .map(Settings::sanitized)
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self) {
+        let path = Self::path();
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        match serde_json::to_string_pretty(self) {
+            Ok(text) => {
+                if let Err(e) = std::fs::write(&path, text) {
+                    crate::log!("could not save settings: {e}");
+                }
+            }
+            Err(e) => crate::log!("could not encode settings: {e}"),
+        }
+    }
+
+    /// Keep hand-edited values inside a range that still works.
+    pub fn sanitized(mut self) -> Self {
+        let d = Settings::default();
+        self.gap = if self.gap.is_finite() { self.gap.clamp(0.0, 40.0) } else { d.gap };
+        self.snap_distance = if self.snap_distance.is_finite() {
+            self.snap_distance.clamp(8.0, 120.0)
+        } else {
+            d.snap_distance
+        };
+        self
+    }
+
+    /// `corner_radius` is how round this system draws its window corners.
+    pub fn engine_config(&self, corner_radius: f64) -> EngineConfig {
+        EngineConfig {
+            enabled: self.enabled,
+            gap: self.gap,
+            snap_distance: self.snap_distance,
+            animate: self.animate,
+            glow: self.glow,
+            group_minimize: self.group_minimize,
+            group_raise: self.group_raise,
+            corner_radius,
+            ..EngineConfig::default()
+        }
+    }
+}
+
+/// Where settings, the log and downloaded updates live.
+pub fn data_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(base) = std::env::var_os("APPDATA") {
+            return PathBuf::from(base).join(APP_NAME);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home).join("Library/Application Support").join(APP_NAME);
+        }
+    }
+    std::env::temp_dir().join(APP_NAME)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_and_missing_fields_fall_back_to_defaults() {
+        let s: Settings = serde_json::from_str(r#"{"glow": false, "something_new": 3}"#).unwrap();
+        assert!(!s.glow);
+        assert!(s.enabled);
+        assert_eq!(s.gap, 8.0);
+        assert_eq!(s.launch_at_login, None);
+    }
+
+    #[test]
+    fn silly_values_are_reined_in() {
+        let s: Settings = serde_json::from_str(r#"{"gap": 900, "snap_distance": -4}"#).unwrap();
+        let s = s.sanitized();
+        assert_eq!(s.gap, 40.0);
+        assert_eq!(s.snap_distance, 8.0);
+    }
+
+    #[test]
+    fn settings_round_trip() {
+        let mut s = Settings::default();
+        s.launch_at_login = Some(true);
+        s.animate = false;
+        let text = serde_json::to_string(&s).unwrap();
+        assert_eq!(serde_json::from_str::<Settings>(&text).unwrap(), s);
+    }
+}

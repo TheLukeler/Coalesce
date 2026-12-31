@@ -1,0 +1,696 @@
+//! The Windows app: a hidden window, a tray icon, a handful of system event
+//! hooks, and the glue between those and the engine.
+
+pub mod install;
+pub mod overlay;
+pub mod selftest;
+pub mod tray;
+pub mod wm;
+
+use std::cell::RefCell;
+
+use windows::core::{w, HSTRING, PCWSTR};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
+use windows::Win32::UI::HiDpi::{
+    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, KillTimer,
+    MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetTimer,
+    TranslateMessage, EVENT_OBJECT_DESTROY, EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND,
+    EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND,
+    EVENT_SYSTEM_MOVESIZESTART, IDYES, MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND, MB_TOPMOST,
+    MB_YESNO, MSG, SW_SHOWNORMAL, WINDOW_EX_STYLE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+    WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER,
+    WNDCLASSEXW, WS_OVERLAPPED,
+};
+
+use self::overlay::Overlay;
+use self::tray::{Item, Tray, MAIN_CLASS, WM_TRAY};
+use self::wm::{hwnd_of, id_of, WinDesk};
+use super::Clock;
+use crate::config::{Settings, VERSION};
+use crate::engine::{Command, Engine, Mods};
+use crate::glow::GlowScene;
+use crate::update::Updater;
+
+const TIMER_TICK: usize = 1;
+const TIMER_IDLE: usize = 2;
+const TIMER_WATCH: usize = 3;
+/// Posted to ourselves to show the first-run greeting once the loop is running.
+const WM_WELCOME: u32 = WM_APP + 2;
+
+const ID_ENABLED: u32 = 10;
+const ID_GLOW: u32 = 11;
+const ID_ANIMATE: u32 = 12;
+const ID_GROUP_MIN: u32 = 13;
+const ID_GROUP_RAISE: u32 = 14;
+const ID_UNGROUP: u32 = 20;
+const ID_AUTOSTART: u32 = 30;
+const ID_UPDATE: u32 = 31;
+const ID_LOG: u32 = 32;
+const ID_HELP: u32 = 33;
+const ID_QUIT: u32 = 40;
+
+struct App {
+    hwnd: HWND,
+    pid: u32,
+    clock: Clock,
+    engine: Engine,
+    settings: Settings,
+    corner_radius: f64,
+    overlay: Option<Overlay>,
+    tray: Tray,
+    /// The window the user is moving or resizing right now.
+    drag: Option<HWND>,
+    /// True when that drag was found by watching rather than announced by
+    /// Windows, so it has to be ended by watching too.
+    drag_watched: bool,
+    /// A window that might be about to be dragged: the mouse button is down
+    /// on it, and this is where it was at that moment.
+    watch: Option<(HWND, crate::geom::Rect, f64)>,
+    /// Set once a press has been ruled out, until the button comes back up.
+    watch_spent: bool,
+    move_hook: Option<HWINEVENTHOOK>,
+    hooks: Vec<HWINEVENTHOOK>,
+    ticking: bool,
+    updater: Updater,
+    taskbar_created: u32,
+}
+
+thread_local! {
+    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+}
+
+/// Run `f` on the app. Windows can call back into us while we are already
+/// handling something (a modal menu, a message box); those nested calls are
+/// skipped rather than allowed to trip over the work in progress.
+fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
+    APP.with(|cell| {
+        let mut guard = cell.try_borrow_mut().ok()?;
+        guard.as_mut().map(f)
+    })
+}
+
+fn hook(first: u32, last: u32) -> Option<HWINEVENTHOOK> {
+    let h = unsafe {
+        SetWinEventHook(first, last, None, Some(on_win_event), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS)
+    };
+    if h.is_invalid() {
+        crate::log!("could not hook window events {first:#x}..{last:#x}");
+        None
+    } else {
+        Some(h)
+    }
+}
+
+unsafe extern "system" fn on_win_event(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    if std::env::var_os("COALESCE_TRACE").is_some() && event != EVENT_OBJECT_LOCATIONCHANGE {
+        crate::log!("TRACE event {event:#06x} hwnd {:#x} obj {id_object} child {id_child}", hwnd.0 as isize);
+    }
+    // Only events about a window itself, not its caret, cursor or controls.
+    if hwnd.is_invalid() || id_object != 0 || id_child != 0 {
+        return;
+    }
+    with_app(|app| app.on_event(event, hwnd));
+}
+
+/// Carry out the engine's commands.
+fn apply(cmds: Vec<Command>, overlay: Option<&mut Overlay>) {
+    let mut glow: Option<Option<GlowScene>> = None;
+    for cmd in cmds {
+        match cmd {
+            Command::SetFrame { id, rect, .. } => wm::set_frame(hwnd_of(id), &rect),
+            Command::Minimize(id) => wm::minimize(hwnd_of(id)),
+            Command::Restore(id) => wm::restore(hwnd_of(id)),
+            Command::Raise { ids, leader } => wm::raise_behind(&ids, hwnd_of(leader)),
+            // Several outline updates can arrive in one batch; draw the last.
+            Command::Glow(scene) => glow = Some(scene),
+        }
+    }
+    if let (Some(scene), Some(overlay)) = (glow, overlay) {
+        match scene {
+            Some(scene) => overlay.show(&scene, &wm::virtual_screen()),
+            None => overlay.hide(),
+        }
+    }
+}
+
+impl App {
+    fn now(&self) -> f64 {
+        self.clock.now()
+    }
+
+    fn on_event(&mut self, event: u32, hwnd: HWND) {
+        let id = id_of(hwnd);
+        let now = self.now();
+        match event {
+            EVENT_SYSTEM_MOVESIZESTART => self.begin_drag(hwnd),
+            EVENT_SYSTEM_MOVESIZEEND => self.end_drag(hwnd),
+            EVENT_OBJECT_LOCATIONCHANGE => {
+                if self.drag == Some(hwnd) {
+                    self.drag_moved();
+                }
+            }
+            EVENT_SYSTEM_MINIMIZESTART => {
+                let cmds = self.engine.window_minimized(id, now);
+                self.execute(cmds);
+            }
+            EVENT_SYSTEM_MINIMIZEEND => {
+                let cmds = self.engine.window_restored(id, now);
+                self.execute(cmds);
+            }
+            EVENT_SYSTEM_FOREGROUND => {
+                let cmds = self.engine.window_focused(id, now);
+                self.execute(cmds);
+            }
+            EVENT_OBJECT_DESTROY => {
+                let tracked = self.drag == Some(hwnd) || self.engine.group_of(id).is_some();
+                if tracked {
+                    wm::forget(hwnd);
+                    if self.drag == Some(hwnd) {
+                        self.drag = None;
+                        self.drag_watched = false;
+                        self.unhook_moves();
+                    }
+                    let cmds = self.engine.window_gone(id, now);
+                    self.execute(cmds);
+                }
+            }
+            _ => {}
+        }
+        self.sync_timers();
+    }
+
+    fn begin_drag(&mut self, hwnd: HWND) {
+        self.watch = None;
+        if self.drag == Some(hwnd) {
+            // Already being followed by watching; Windows will tell us when it ends.
+            self.drag_watched = false;
+            return;
+        }
+        if self.drag.is_some() || !wm::is_ordinary(hwnd, self.pid) || !wm::can_move(hwnd) {
+            return;
+        }
+        let Some(rect) = wm::visible_rect(hwnd) else { return };
+        self.drag = Some(hwnd);
+        self.drag_watched = false;
+        self.engine.drag_start(id_of(hwnd), rect, self.now());
+        if self.move_hook.is_none() {
+            // Position changes are noisy system-wide, so only listen while
+            // something is actually being dragged.
+            self.move_hook = hook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE);
+        }
+    }
+
+    fn drag_moved(&mut self) {
+        let Some(hwnd) = self.drag else { return };
+        let Some(rect) = wm::visible_rect(hwnd) else { return };
+        let desk = WinDesk::new();
+        let cmds = self.engine.drag_update(rect, wm::mods(), &desk, self.now());
+        self.execute(cmds);
+    }
+
+    /// Most drags are announced by Windows. A few programs move their own
+    /// windows without telling it (custom title bars, drag-anywhere tools),
+    /// so while the mouse button is held this watches the window in front,
+    /// and if it starts to move, treats that as a drag as well.
+    fn watch_for_drag(&mut self) {
+        let down = wm::primary_button_down();
+        if !down {
+            self.watch_spent = false;
+            self.watch = None;
+            if self.drag_watched {
+                if let Some(hwnd) = self.drag {
+                    self.end_drag(hwnd);
+                }
+            }
+            return;
+        }
+        if self.drag.is_some() || self.watch_spent {
+            return;
+        }
+        let now = self.now();
+        match self.watch {
+            None => {
+                let candidate = wm::foreground()
+                    .filter(|&h| wm::is_ordinary(h, self.pid) && wm::can_move(h))
+                    .and_then(|h| wm::visible_rect(h).map(|r| (h, r, now)));
+                match candidate {
+                    Some(c) => self.watch = Some(c),
+                    None => self.watch_spent = true,
+                }
+            }
+            Some((hwnd, start, since)) => {
+                let moved = wm::visible_rect(hwnd).is_some_and(|r| !r.approx_eq(&start, 1.5));
+                if moved && wm::is_maximized(hwnd) {
+                    // A double-click on the title bar, not a drag.
+                    self.watch = None;
+                    self.watch_spent = true;
+                } else if moved && !self.engine.is_settling(id_of(hwnd)) {
+                    self.watch = None;
+                    self.drag = Some(hwnd);
+                    self.drag_watched = true;
+                    self.engine.drag_start(id_of(hwnd), start, now);
+                } else if now - since > 2.0 {
+                    // Held this long without the window moving: it is a
+                    // click-and-hold on something else.
+                    self.watch = None;
+                    self.watch_spent = true;
+                }
+            }
+        }
+    }
+
+    fn end_drag(&mut self, hwnd: HWND) {
+        if self.drag != Some(hwnd) {
+            return;
+        }
+        self.drag = None;
+        self.drag_watched = false;
+        self.unhook_moves();
+        let now = self.now();
+        let Some(rect) = wm::visible_rect(hwnd) else {
+            let cmds = self.engine.window_gone(id_of(hwnd), now);
+            self.execute(cmds);
+            return;
+        };
+        let mut mods = wm::mods();
+        if wm::is_maximized(hwnd) || wm::is_minimized(hwnd) {
+            // Dropped onto the top of the screen: Windows maximized it.
+            mods = Mods { bypass: true, ..mods };
+        }
+        let desk = WinDesk::new();
+        let cmds = self.engine.drag_end(rect, wm::cursor(), mods, &desk, now);
+        self.execute(cmds);
+    }
+
+    fn unhook_moves(&mut self) {
+        if let Some(h) = self.move_hook.take() {
+            unsafe {
+                let _ = UnhookWinEvent(h);
+            }
+        }
+    }
+
+    fn execute(&mut self, cmds: Vec<Command>) {
+        apply(cmds, self.overlay.as_mut());
+    }
+
+    fn sync_timers(&mut self) {
+        let want = self.drag.is_some() || self.watch.is_some() || self.engine.wants_ticks();
+        if want == self.ticking {
+            return;
+        }
+        unsafe {
+            if want {
+                SetTimer(Some(self.hwnd), TIMER_TICK, 10, None);
+            } else {
+                let _ = KillTimer(Some(self.hwnd), TIMER_TICK);
+            }
+        }
+        self.ticking = want;
+    }
+
+    fn on_timer(&mut self, id: usize) {
+        match id {
+            TIMER_WATCH => self.watch_for_drag(),
+            TIMER_TICK => {
+                self.watch_for_drag();
+                // Also poll the dragged window, so a key pressed while the
+                // mouse is held still is noticed.
+                self.drag_moved();
+                let desk = WinDesk::new();
+                let cmds = self.engine.tick(&desk, self.now());
+                self.execute(cmds);
+            }
+            TIMER_IDLE => self.on_idle(),
+            _ => {}
+        }
+        self.sync_timers();
+    }
+
+    /// Twice a second: install a finished update, and notice anything that
+    /// happened to grouped windows without an event telling us.
+    fn on_idle(&mut self) {
+        if self.drag.is_none() {
+            if let Some(staged) = self.updater.take_ready() {
+                match install::apply_update(&staged) {
+                    Ok(()) => {
+                        crate::log!("restarting into version {}", staged.version);
+                        unsafe {
+                            let _ = DestroyWindow(self.hwnd);
+                        }
+                        return;
+                    }
+                    Err(e) => crate::log!("could not install the update: {e}"),
+                }
+            }
+        }
+        let now = self.now();
+        for id in self.engine.grouped_ids() {
+            let hwnd = hwnd_of(id);
+            let minimized = wm::exists(hwnd) && wm::is_minimized(hwnd);
+            let gone = !wm::exists(hwnd)
+                || wm::is_maximized(hwnd)
+                || (!minimized && (wm::is_hidden(hwnd) || wm::is_fullscreen(hwnd)));
+            if gone {
+                wm::forget(hwnd);
+                let cmds = self.engine.window_gone(id, now);
+                self.execute(cmds);
+            }
+        }
+        let desk = WinDesk::new();
+        let cmds = self.engine.validate(&desk, now);
+        self.execute(cmds);
+    }
+
+    fn menu_items(&self) -> Vec<Item> {
+        let s = &self.settings;
+        vec![
+            Item::Label(self.updater.status_text()),
+            Item::Separator,
+            Item::Check { id: ID_ENABLED, text: "Snap windows together", checked: s.enabled },
+            Item::Check { id: ID_GLOW, text: "Liquid outline", checked: s.glow },
+            Item::Check { id: ID_ANIMATE, text: "Animate windows", checked: s.animate },
+            Item::Check { id: ID_GROUP_MIN, text: "Minimize a group together", checked: s.group_minimize },
+            Item::Check { id: ID_GROUP_RAISE, text: "Bring a group forward together", checked: s.group_raise },
+            Item::Separator,
+            Item::Action { id: ID_UNGROUP, text: "Ungroup all windows" },
+            Item::Separator,
+            Item::Check { id: ID_AUTOSTART, text: "Start when I sign in", checked: install::autostart_enabled() },
+            Item::Action { id: ID_UPDATE, text: "Check for updates" },
+            Item::Action { id: ID_LOG, text: "Open log file" },
+            Item::Action { id: ID_HELP, text: "How it works" },
+            Item::Separator,
+            Item::Action { id: ID_QUIT, text: "Quit Coalesce" },
+        ]
+    }
+
+    fn apply_settings(&mut self) {
+        self.settings.save();
+        self.engine.set_config(self.settings.engine_config(self.corner_radius));
+    }
+
+    fn on_menu(&mut self, id: u32) {
+        match id {
+            ID_ENABLED => self.settings.enabled = !self.settings.enabled,
+            ID_GLOW => self.settings.glow = !self.settings.glow,
+            ID_ANIMATE => self.settings.animate = !self.settings.animate,
+            ID_GROUP_MIN => self.settings.group_minimize = !self.settings.group_minimize,
+            ID_GROUP_RAISE => self.settings.group_raise = !self.settings.group_raise,
+            ID_UNGROUP => {
+                let cmds = self.engine.ungroup_all(self.now());
+                self.execute(cmds);
+            }
+            ID_AUTOSTART => {
+                let on = !install::autostart_enabled();
+                install::set_autostart(on);
+                self.settings.launch_at_login = Some(on);
+            }
+            ID_UPDATE => self.updater.check_in_background(),
+            ID_LOG => unsafe {
+                ShellExecuteW(
+                    None,
+                    w!("open"),
+                    &HSTRING::from(crate::log::path().as_path()),
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    SW_SHOWNORMAL,
+                );
+            },
+            ID_QUIT => unsafe {
+                let _ = DestroyWindow(self.hwnd);
+            },
+            _ => {}
+        }
+        self.apply_settings();
+        self.sync_timers();
+    }
+}
+
+unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_TIMER => {
+            with_app(|app| app.on_timer(wparam.0));
+            LRESULT(0)
+        }
+        WM_TRAY => {
+            let what = (lparam.0 as u32) & 0xFFFF;
+            if what == WM_LBUTTONUP || what == WM_RBUTTONUP || what == WM_CONTEXTMENU {
+                // The menu runs its own message loop, so it must not be shown
+                // while the app is borrowed: collect, show, then act.
+                if let Some(items) = with_app(|app| app.menu_items()) {
+                    match tray::show_menu(hwnd, &items) {
+                        Some(ID_HELP) => show_help(hwnd),
+                        Some(id) => {
+                            with_app(|app| app.on_menu(id));
+                        }
+                        None => {}
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_WELCOME => {
+            welcome(hwnd, wparam.0 != 0);
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            unsafe { PostQuitMessage(0) };
+            LRESULT(0)
+        }
+        _ => {
+            let recreated = with_app(|app| {
+                if msg == app.taskbar_created {
+                    // Explorer restarted and lost our icon.
+                    app.tray.add();
+                    true
+                } else {
+                    false
+                }
+            });
+            if recreated == Some(true) {
+                return LRESULT(0);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+    }
+}
+
+fn show_help(hwnd: HWND) {
+    let text = super::help_text("Alt", "Shift");
+    unsafe {
+        MessageBoxW(Some(hwnd), &HSTRING::from(text), w!("How Coalesce works"), MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND);
+    }
+}
+
+/// First run: say where the app lives and ask about starting at sign-in.
+fn welcome(hwnd: HWND, ask_autostart: bool) {
+    if !ask_autostart {
+        return;
+    }
+    let text = format!(
+        "Coalesce is running. Its icon is in the notification area at the right end of the taskbar \
+         (you may need to click the ^ arrow to see it).\n\n{}\n\n\
+         Start Coalesce automatically when you sign in to Windows?",
+        super::help_text("Alt", "Shift")
+    );
+    let answer = unsafe {
+        MessageBoxW(
+            Some(hwnd),
+            &HSTRING::from(text),
+            w!("Coalesce"),
+            MB_YESNO | MB_ICONINFORMATION | MB_SETFOREGROUND | MB_TOPMOST,
+        )
+    };
+    let on = answer == IDYES;
+    install::set_autostart(on);
+    with_app(|app| {
+        app.settings.launch_at_login = Some(on);
+        app.settings.save();
+    });
+}
+
+/// Create the hidden window, tray icon, overlay and event hooks, and make the
+/// app reachable from the callbacks. Returns the hidden window.
+fn start_app(settings: &Settings, updater: &Updater, quiet: bool) -> Option<HWND> {
+    let corner_radius = if install::is_windows_11() { 8.0 } else { 0.0 };
+    let instance: HINSTANCE = match unsafe { GetModuleHandleW(None) } {
+        Ok(module) => module.into(),
+        Err(e) => {
+            crate::log!("GetModuleHandle failed: {e}");
+            return None;
+        }
+    };
+    let hwnd = unsafe {
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(main_proc),
+            hInstance: instance,
+            lpszClassName: if quiet { w!("CoalesceSelfTest") } else { MAIN_CLASS },
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+        // Never shown. It exists to receive timers and tray messages.
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            wc.lpszClassName,
+            w!("Coalesce"),
+            WS_OVERLAPPED,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(instance),
+            None,
+        )
+    };
+    let hwnd = match hwnd {
+        Ok(h) => h,
+        Err(e) => {
+            crate::log!("could not create the main window: {e}");
+            return None;
+        }
+    };
+
+    let app = App {
+        hwnd,
+        pid: unsafe { GetCurrentProcessId() },
+        clock: Clock::new(),
+        engine: Engine::new(settings.engine_config(corner_radius)),
+        corner_radius,
+        overlay: Overlay::new(instance),
+        tray: Tray::new(hwnd, !quiet),
+        drag: None,
+        drag_watched: false,
+        watch: None,
+        watch_spent: false,
+        move_hook: None,
+        hooks: [
+            (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
+            (EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND),
+            (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
+            (EVENT_OBJECT_DESTROY, EVENT_OBJECT_DESTROY),
+        ]
+        .into_iter()
+        .chain(std::env::var_os("COALESCE_TRACE").map(|_| (0x0001, 0x7FFF_FFFF)))
+        .filter_map(|(a, b)| hook(a, b))
+        .collect(),
+        ticking: false,
+        updater: updater.clone(),
+        taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
+        settings: settings.clone(),
+    };
+    APP.with(|cell| *cell.borrow_mut() = Some(app));
+    unsafe {
+        SetTimer(Some(hwnd), TIMER_IDLE, 500, None);
+        SetTimer(Some(hwnd), TIMER_WATCH, 100, None);
+    }
+    Some(hwnd)
+}
+
+/// Run until the hidden window is destroyed.
+fn message_loop() {
+    let mut msg = MSG::default();
+    unsafe {
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+/// Take everything down in order: hooks first, then the windows.
+fn stop_app() {
+    let app = APP.with(|cell| cell.borrow_mut().take());
+    if let Some(mut app) = app {
+        app.unhook_moves();
+        for h in app.hooks.drain(..) {
+            unsafe {
+                let _ = UnhookWinEvent(h);
+            }
+        }
+        drop(app);
+    }
+}
+
+fn set_dpi_awareness() {
+    unsafe {
+        // Work in real pixels on every monitor, whatever its scaling. This
+        // fails harmlessly when the program's manifest has already said so.
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+}
+
+pub fn run() -> i32 {
+    crate::log::init();
+    std::panic::set_hook(Box::new(|info| crate::log!("panic: {info}")));
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    crate::log!("Coalesce {VERSION} starting ({})", args.join(" "));
+    set_dpi_awareness();
+
+    if let Some(i) = args.iter().position(|a| a == "--test-window") {
+        return selftest::test_window(args.get(i + 1).map(String::as_str).unwrap_or("A"));
+    }
+    if let Some(i) = args.iter().position(|a| a == "--self-test") {
+        return selftest::run(args.get(i + 1).map(std::path::PathBuf::from));
+    }
+    if args.iter().any(|a| a == "--uninstall") {
+        install::uninstall();
+        unsafe {
+            MessageBoxW(None, w!("Coalesce has been removed."), w!("Coalesce"), MB_OK | MB_ICONINFORMATION);
+        }
+        return 0;
+    }
+    if let install::Installed::Handed = install::ensure_installed(&args) {
+        return 0;
+    }
+    let handover = args.iter().any(|a| a == "--installed" || a == "--updated");
+    let Some(_instance) = install::acquire_single_instance(handover) else {
+        crate::log!("already running; exiting");
+        return 0;
+    };
+    install::cleanup();
+
+    let settings = Settings::load();
+    let updater = Updater::new();
+    let Some(hwnd) = start_app(&settings, &updater, false) else { return 1 };
+
+    if let Some(i) = args.iter().position(|a| a == "--updated") {
+        let version = args.get(i + 1).cloned().unwrap_or_else(|| VERSION.to_string());
+        with_app(|app| app.tray.balloon("Coalesce was updated", &format!("Now running version {version}.")));
+    }
+    unsafe {
+        let first_run = settings.launch_at_login.is_none();
+        let _ = PostMessageW(Some(hwnd), WM_WELCOME, WPARAM(first_run as usize), LPARAM(0));
+    }
+    if settings.auto_update {
+        updater.check_in_background();
+    }
+
+    message_loop();
+    stop_app();
+    crate::log!("Coalesce exiting");
+    0
+}

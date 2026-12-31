@@ -1,0 +1,81 @@
+[package]
+name = "coalesce"
+version = "0.1.0"
+edition = "2021"
+description = "Magnetic window snapping: drag windows together and they fit themselves into a group."
+repository = "https://github.com/TheLukeler/Coalesce"
+default-run = "coalesce"
+build = "build.rs"
+
+# The resource compiler is only needed, and only available, when the build
+# machine itself is Windows.
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+[lib]
+name = "coalesce"
+path = "src/lib.rs"
+
+[[bin]]
+name = "coalesce"
+path = "src/main.rs"
+
+[[bin]]
+name = "coalesce-sim"
+path = "src/bin/sim.rs"
+required-features = ["sim"]
+
+[features]
+default = []
+# Offline simulator that renders the engine + glow to PNG frames. Dev tool only.
+sim = ["dep:png"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+png = { version = "0.18", optional = true }
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+# TLS comes from the operating system (SChannel / Secure Transport), so there
+# is no bundled crypto library and no bundled certificate list.
+ureq = { version = "3", default-features = false, features = ["native-tls-no-default", "gzip"] }
+sha2 = "0.11"
+
+[target.'cfg(windows)'.dependencies.windows]
+version = "0.101"
+features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Dwm",
+  "Win32_Graphics_Gdi",
+  "Win32_Security",
+  "Win32_System_Com",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Registry",
+  "Win32_System_Threading",
+  "Win32_UI_Accessibility",
+  "Win32_UI_HiDpi",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+]
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-app-kit = "0.3"
+objc2-quartz-core = "0.3"
+block2 = "0.6"
+accessibility-sys = "0.2"
+core-foundation = "0.10"
+core-graphics = "0.25"
+foreign-types = "0.5"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true
+panic = "abort"
+
+[profile.dev.package."*"]
+opt-level = 1

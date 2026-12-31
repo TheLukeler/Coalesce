@@ -1,0 +1,416 @@
+//! `Coalesce.exe --self-test report.txt`
+//!
+//! Exercises the real Windows code against real windows and writes down what
+//! happened. It opens two plain test windows (this same program, started with
+//! `--test-window`), then: checks windows land exactly where they are put,
+//! replays a snap, a group move, a seam drag and a group minimize through the
+//! engine, and finally drives a snap with real mouse input so the system
+//! event hooks are exercised too. It runs on every build in CI, which is the
+//! only place this code meets a real Windows desktop before it reaches a user.
+
+use std::path::PathBuf;
+use std::process::{Child, Command};
+use std::time::{Duration, Instant};
+
+use windows::core::{w, HSTRING};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Graphics::Gdi::{GetStockObject, HBRUSH, WHITE_BRUSH};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN,
+    MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT, MOUSE_EVENT_FLAGS,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, LoadCursorW,
+    PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, SetForegroundWindow, SetTimer,
+    SetWindowPos, ShowWindow, TranslateMessage, HWND_TOPMOST, IDC_ARROW, MSG, PM_REMOVE,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_MINIMIZE, SW_RESTORE, WINDOW_EX_STYLE, WM_CLOSE,
+    WM_DESTROY, WM_TIMER, WNDCLASSEXW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+};
+
+use super::overlay::Overlay;
+use super::wm::{self, id_of, WinDesk};
+use super::{apply, message_loop, start_app, stop_app, with_app};
+use crate::config::Settings;
+use crate::engine::{Desktop, Engine, Mods};
+use crate::geom::{Point, Rect};
+use crate::platform::Clock;
+use crate::update::Updater;
+
+// ----------------------------------------------------------------------
+// The test windows
+// ----------------------------------------------------------------------
+
+unsafe extern "system" fn test_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        // Never outlive the test that started us.
+        WM_TIMER => {
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            unsafe { PostQuitMessage(0) };
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+/// Child-process mode: one ordinary resizable window and nothing else.
+pub fn test_window(title: &str) -> i32 {
+    unsafe {
+        let Ok(module) = GetModuleHandleW(None) else { return 1 };
+        let instance: HINSTANCE = module.into();
+        let class = w!("CoalesceTestWindow");
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(test_proc),
+            hInstance: instance,
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            hbrBackground: HBRUSH(GetStockObject(WHITE_BRUSH).0),
+            lpszClassName: class,
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+        let Ok(hwnd) = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            class,
+            &HSTRING::from(title),
+            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            80,
+            80,
+            360,
+            260,
+            None,
+            None,
+            Some(instance),
+            None,
+        ) else {
+            return 1;
+        };
+        SetTimer(Some(hwnd), 1, 180_000, None);
+    }
+    message_loop();
+    0
+}
+
+// ----------------------------------------------------------------------
+// The report
+// ----------------------------------------------------------------------
+
+struct Report {
+    lines: Vec<String>,
+    failures: usize,
+}
+
+impl Report {
+    fn note(&mut self, text: impl Into<String>) {
+        let text = text.into();
+        crate::log!("self-test: {text}");
+        self.lines.push(text);
+    }
+
+    fn check(&mut self, name: &str, ok: bool, detail: impl Into<String>) -> bool {
+        let detail = detail.into();
+        if !ok {
+            self.failures += 1;
+        }
+        self.note(format!("[{}] {name}{}{detail}", if ok { "PASS" } else { "FAIL" }, if detail.is_empty() { "" } else { ": " }));
+        ok
+    }
+
+    /// Something worth knowing that should not fail the build on its own.
+    fn soft(&mut self, name: &str, ok: bool, detail: impl Into<String>) {
+        let detail = detail.into();
+        self.note(format!("[{}] {name}{}{detail}", if ok { "PASS" } else { "WARN" }, if detail.is_empty() { "" } else { ": " }));
+    }
+}
+
+/// Let window messages flow for a while. Moves of other processes' windows
+/// are asynchronous, so the test waits like this before measuring.
+fn pump(ms: u64) {
+    let until = Instant::now() + Duration::from_millis(ms);
+    let mut msg = MSG::default();
+    while Instant::now() < until {
+        unsafe {
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn find(title: &str) -> Option<HWND> {
+    for _ in 0..100 {
+        if let Ok(h) = unsafe { FindWindowW(w!("CoalesceTestWindow"), &HSTRING::from(title)) } {
+            if !h.is_invalid() {
+                return Some(h);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    None
+}
+
+fn rect_of(hwnd: HWND) -> Rect {
+    wm::visible_rect(hwnd).unwrap_or_default()
+}
+
+fn place(hwnd: HWND, rect: &Rect) {
+    wm::set_frame(hwnd, rect);
+    unsafe {
+        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+}
+
+/// Run the engine until it has nothing more to do.
+fn settle(engine: &mut Engine, clock: &Clock, overlay: &mut Option<Overlay>) {
+    for _ in 0..150 {
+        pump(30);
+        if !engine.wants_ticks() {
+            break;
+        }
+        let cmds = engine.tick(&WinDesk::new(), clock.now());
+        apply(cmds, overlay.as_mut());
+    }
+    pump(150);
+}
+
+/// Pretend the user dragged `hwnd` from where it is to `to`.
+fn drag(engine: &mut Engine, clock: &Clock, overlay: &mut Option<Overlay>, hwnd: HWND, to: Rect) {
+    let from = rect_of(hwnd);
+    engine.drag_start(id_of(hwnd), from, clock.now());
+    for i in 1..=8 {
+        wm::set_frame(hwnd, &Rect::lerp(&from, &to, i as f64 / 8.0).round());
+        pump(40);
+        let cmds = engine.drag_update(rect_of(hwnd), Mods::default(), &WinDesk::new(), clock.now());
+        apply(cmds, overlay.as_mut());
+    }
+    pump(60);
+    let end = rect_of(hwnd);
+    let cursor = Point::new(end.x + end.w / 2.0, end.y + 10.0);
+    let cmds = engine.drag_end(end, cursor, Mods::default(), &WinDesk::new(), clock.now());
+    apply(cmds, overlay.as_mut());
+    settle(engine, clock, overlay);
+}
+
+/// Do the real windows sit where the engine believes they do?
+fn layout_matches(engine: &Engine) -> (bool, String) {
+    let mut ok = true;
+    let mut text = String::new();
+    for group in engine.groups() {
+        for (id, want) in group.layout() {
+            let have = rect_of(wm::hwnd_of(id));
+            let close = have.approx_eq(&want, 2.0);
+            ok &= close;
+            text.push_str(&format!(" [{} want {want:?} have {have:?}]", if close { "ok" } else { "OFF" }));
+        }
+    }
+    (ok, text)
+}
+
+fn mouse(flags: MOUSE_EVENT_FLAGS, at: Option<Point>) {
+    let screen = wm::virtual_screen();
+    let (dx, dy, extra) = match at {
+        Some(p) => (
+            (((p.x - screen.x) * 65535.0) / (screen.w - 1.0).max(1.0)).round() as i32,
+            (((p.y - screen.y) * 65535.0) / (screen.h - 1.0).max(1.0)).round() as i32,
+            MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+        ),
+        None => (0, 0, MOUSE_EVENT_FLAGS(0)),
+    };
+    let input = INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 { mi: MOUSEINPUT { dx, dy, mouseData: 0, dwFlags: flags | extra, time: 0, dwExtraInfo: 0 } },
+    };
+    unsafe {
+        SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+// ----------------------------------------------------------------------
+// The test
+// ----------------------------------------------------------------------
+
+pub fn run(report_path: Option<PathBuf>) -> i32 {
+    let mut r = Report { lines: Vec::new(), failures: 0 };
+    r.note(format!("Coalesce {} self-test on Windows", crate::config::VERSION));
+
+    let exe = match std::env::current_exe() {
+        Ok(e) => e,
+        Err(e) => {
+            r.check("locate this program", false, e.to_string());
+            return finish(r, report_path, Vec::new());
+        }
+    };
+    let titles = ["Coalesce Test A", "Coalesce Test B"];
+    let mut kids: Vec<Child> = Vec::new();
+    for t in titles {
+        match Command::new(&exe).args(["--test-window", t]).spawn() {
+            Ok(c) => kids.push(c),
+            Err(e) => {
+                r.check("start a test window", false, e.to_string());
+            }
+        }
+    }
+    let (Some(a), Some(b)) = (find(titles[0]), find(titles[1])) else {
+        r.check("find the test windows", false, "they never appeared");
+        return finish(r, report_path, kids);
+    };
+    pump(300);
+
+    let desk = WinDesk::new();
+    let screen = wm::virtual_screen();
+    let work = desk.work_area(&Rect::new(0.0, 0.0, 10.0, 10.0));
+    let scale = desk.scale(&work);
+    r.note(format!("desktop {screen:?}, work area {work:?}, scale {scale}, windows 11: {}", super::install::is_windows_11()));
+
+    // 1. Windows land exactly where they are put, invisible borders and all.
+    let a_home = Rect::new(work.x + 40.0, work.y + 40.0, (work.w * 0.45).floor(), (work.h * 0.55).floor());
+    let b_home = Rect::new(a_home.right() + 120.0, a_home.y + 30.0, 240.0, 200.0);
+    place(a, &a_home);
+    place(b, &b_home);
+    pump(500);
+    r.check("place window A", rect_of(a).approx_eq(&a_home, 1.0), format!("want {a_home:?} have {:?}", rect_of(a)));
+    r.check("place window B", rect_of(b).approx_eq(&b_home, 1.0), format!("want {b_home:?} have {:?}", rect_of(b)));
+
+    let pid = std::process::id();
+    r.check("test windows count as ordinary windows", wm::is_ordinary(a, pid) && wm::is_ordinary(b, pid), "");
+    r.check("test windows can be managed", wm::can_manage(a) && wm::can_manage(b), "");
+    let listed = WinDesk::new().windows();
+    let seen = [a, b].iter().all(|h| listed.iter().any(|w| w.id == id_of(*h)));
+    r.check("window list includes both", seen, format!("{} windows listed", listed.len()));
+
+    // 2. The overlay window.
+    let module = unsafe { GetModuleHandleW(None) };
+    let mut overlay = module.ok().and_then(|m| Overlay::new(m.into()));
+    r.check("create the overlay window", overlay.is_some(), "");
+
+    // 3. Snap B onto A's right edge.
+    let settings = Settings { animate: false, ..Settings::default() };
+    let radius = if super::install::is_windows_11() { 8.0 } else { 0.0 };
+    let mut engine = Engine::new(settings.engine_config(radius));
+    let clock = Clock::new();
+    let gap = (settings.gap * scale).round();
+    drag(&mut engine, &clock, &mut overlay, b, Rect::new(a_home.right() + 12.0, b_home.y, b_home.w, b_home.h));
+    let (ra, rb) = (rect_of(a), rect_of(b));
+    let grouped = engine.groups().len() == 1 && engine.groups()[0].len() == 2;
+    r.check("dropping B beside A makes a group", grouped, format!("{} groups", engine.groups().len()));
+    let (ok, text) = layout_matches(&engine);
+    r.check("both windows are where the engine put them", grouped && ok, text);
+    let fitted = (rb.h - ra.h).abs() <= 2.0 && (rb.y - ra.y).abs() <= 2.0 && (rb.x - (ra.right() + gap)).abs() <= 2.0;
+    r.check("B took A's height and sits one gap to its right", fitted, format!("A {ra:?} B {rb:?} gap {gap}"));
+
+    // 4. Drag A: the group moves as one.
+    let before_b = rect_of(b);
+    drag(&mut engine, &clock, &mut overlay, a, rect_of(a).translate(30.0, 24.0));
+    let after_b = rect_of(b);
+    let followed = (after_b.x - before_b.x - 30.0).abs() <= 2.0 && (after_b.y - before_b.y - 24.0).abs() <= 2.0;
+    r.check("moving A carries B along", followed, format!("B went from {before_b:?} to {after_b:?}"));
+    let (ok, text) = layout_matches(&engine);
+    r.check("layout still matches after the move", ok, text);
+
+    // 5. Drag the seam: widen A by 40 and B gives up 40.
+    let (ra, rb) = (rect_of(a), rect_of(b));
+    drag(&mut engine, &clock, &mut overlay, a, Rect::new(ra.x, ra.y, ra.w + 40.0, ra.h));
+    let (ra2, rb2) = (rect_of(a), rect_of(b));
+    let traded = (ra2.w - ra.w - 40.0).abs() <= 2.0 && (rb2.x - rb.x - 40.0).abs() <= 2.0 && (rb.w - rb2.w - 40.0).abs() <= 2.0;
+    r.check("widening A narrows B by the same amount", traded, format!("A {ra:?} -> {ra2:?}, B {rb:?} -> {rb2:?}"));
+
+    // 6. Minimize A: B follows. Restore A: B comes back.
+    unsafe {
+        let _ = ShowWindow(a, SW_MINIMIZE);
+    }
+    pump(300);
+    let cmds = engine.window_minimized(id_of(a), clock.now());
+    apply(cmds, overlay.as_mut());
+    pump(900);
+    r.check("minimizing A minimizes B", wm::is_minimized(b), "");
+    unsafe {
+        let _ = ShowWindow(a, SW_RESTORE);
+    }
+    pump(300);
+    let cmds = engine.window_restored(id_of(a), clock.now());
+    apply(cmds, overlay.as_mut());
+    pump(900);
+    r.check("restoring A restores B", !wm::is_minimized(b), "");
+    drop(overlay);
+
+    // 7. The whole app, driven by real mouse input. This is the only step
+    //    that exercises the system event hooks. Some build machines have no
+    //    interactive desktop to send input to, so it warns instead of failing.
+    place(a, &a_home);
+    place(b, &b_home);
+    pump(500);
+    let updater = Updater::new();
+    match start_app(&settings, &updater, true) {
+        None => r.soft("start the app for the mouse test", false, ""),
+        Some(main) => {
+            unsafe {
+                let _ = SetForegroundWindow(b);
+            }
+            let main_raw = main.0 as isize;
+            let grab = Point::new(b_home.x + b_home.w / 2.0, b_home.y + 12.0 * scale);
+            let drop_at = Point::new(grab.x - (b_home.x - (a_home.right() + 10.0)), grab.y);
+            let driver = std::thread::spawn(move || {
+                let sleep = |ms| std::thread::sleep(Duration::from_millis(ms));
+                sleep(500);
+                mouse(MOUSE_EVENT_FLAGS(0), Some(grab));
+                sleep(150);
+                mouse(MOUSEEVENTF_LEFTDOWN, None);
+                sleep(150);
+                for i in 1..=24 {
+                    let t = i as f64 / 24.0;
+                    mouse(MOUSE_EVENT_FLAGS(0), Some(Point::new(grab.x + (drop_at.x - grab.x) * t, grab.y + (drop_at.y - grab.y) * t)));
+                    sleep(35);
+                }
+                sleep(350);
+                mouse(MOUSEEVENTF_LEFTUP, None);
+                sleep(1800);
+                unsafe {
+                    let _ = PostMessageW(Some(HWND(main_raw as *mut core::ffi::c_void)), WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+            });
+            message_loop();
+            let _ = driver.join();
+            let outcome = with_app(|app| {
+                let groups = app.engine.groups().len();
+                let (ok, text) = layout_matches(&app.engine);
+                (groups, ok, text)
+            });
+            stop_app();
+            let moved = !rect_of(b).approx_eq(&b_home, 4.0);
+            r.soft("real mouse input moved window B", moved, format!("B is at {:?}", rect_of(b)));
+            match outcome {
+                Some((groups, ok, text)) => {
+                    r.soft("the app saw the drag and formed a group", groups == 1, format!("{groups} groups"));
+                    r.soft("windows are where the engine put them after a real drag", groups == 1 && ok, text);
+                }
+                None => r.soft("read the app state after the mouse test", false, ""),
+            }
+        }
+    }
+
+    finish(r, report_path, kids)
+}
+
+fn finish(mut r: Report, path: Option<PathBuf>, mut kids: Vec<Child>) -> i32 {
+    for k in kids.iter_mut() {
+        let _ = k.kill();
+        let _ = k.wait();
+    }
+    let failures = r.failures;
+    r.note(if failures == 0 { "RESULT: passed".to_string() } else { format!("RESULT: {failures} check(s) failed") });
+    if let Some(path) = path {
+        let _ = std::fs::write(path, r.lines.join("\r\n") + "\r\n");
+    }
+    if failures == 0 {
+        0
+    } else {
+        1
+    }
+}

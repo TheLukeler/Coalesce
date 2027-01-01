@@ -228,6 +228,36 @@ fn layout_matches(engine: &Engine) -> (bool, String) {
     (ok, text)
 }
 
+/// What a click at `at` would land on, and the state of things around it.
+fn describe_mouse(at: Point, b: HWND) -> String {
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetAncestor, GetClassNameW, SystemParametersInfoW, WindowFromPoint, GA_ROOT, SPI_GETDRAGFULLWINDOWS,
+        SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    };
+    unsafe {
+        let hit = GetAncestor(WindowFromPoint(POINT { x: at.x as i32, y: at.y as i32 }), GA_ROOT);
+        let mut class = [0u16; 128];
+        let n = GetClassNameW(hit, &mut class).max(0) as usize;
+        let mut full = BOOL(0);
+        let _ = SystemParametersInfoW(
+            SPI_GETDRAGFULLWINDOWS,
+            0,
+            Some(&mut full as *mut BOOL as *mut core::ffi::c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        );
+        format!(
+            "cursor {:?}, aimed at {at:?}, under that point: {} ({}), B in front: {}, windows drawn while dragged: {}",
+            wm::cursor(),
+            if hit == b { "B".to_string() } else { format!("{:#x}", hit.0 as usize) },
+            String::from_utf16_lossy(&class[..n]),
+            wm::foreground() == Some(b),
+            full.as_bool()
+        )
+    }
+}
+
 fn mouse(flags: MOUSE_EVENT_FLAGS, at: Option<Point>) {
     let screen = wm::virtual_screen();
     let (dx, dy, extra) = match at {
@@ -243,7 +273,9 @@ fn mouse(flags: MOUSE_EVENT_FLAGS, at: Option<Point>) {
         Anonymous: INPUT_0 { mi: MOUSEINPUT { dx, dy, mouseData: 0, dwFlags: flags | extra, time: 0, dwExtraInfo: 0 } },
     };
     unsafe {
-        SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+        if SendInput(&[input], std::mem::size_of::<INPUT>() as i32) != 1 {
+            crate::log!("self-test: mouse input was refused: {}", windows::core::Error::from_thread());
+        }
     }
 }
 
@@ -439,9 +471,23 @@ pub fn run(report_path: Option<PathBuf>) -> i32 {
             });
             // Stand in for the app's message loop while the mouse does its
             // work, and for a while after so that everything comes to rest.
+            let mut track: Vec<String> = Vec::new();
+            let mut last = None;
+            let began = Instant::now();
             while !driver.is_finished() {
                 pump(40);
+                let dragging = with_app(|app| app.drag.is_some()).unwrap_or(false);
+                let now = (rect_of(b).x as i32, dragging, wm::primary_button_down());
+                if last != Some(now) {
+                    last = Some(now);
+                    track.push(format!("{}ms x={} drag={} down={}", began.elapsed().as_millis(), now.0, now.1, now.2));
+                }
+                if track.len() == 1 && began.elapsed().as_millis() > 400 && began.elapsed().as_millis() < 445 {
+                    r.note(format!("mouse test, before: {}", describe_mouse(grab, b)));
+                }
             }
+            r.note(format!("mouse test, after: {}", describe_mouse(drop_at, b)));
+            r.note(format!("mouse test, B over time: {}", track.join("; ")));
             let _ = driver.join();
             pump(1800);
             let outcome = with_app(|app| {
@@ -472,8 +518,8 @@ pub fn run(report_path: Option<PathBuf>) -> i32 {
             }
             message_loop();
             stop_app();
-            let moved = !rect_of(b).approx_eq(&b_home, 4.0);
-            r.soft("real mouse input moved window B", moved, format!("B is at {:?}", rect_of(b)));
+            let moved = !before.approx_eq(&b_home, 4.0);
+            r.soft("real mouse input moved window B", moved, format!("B was at {before:?}"));
             match outcome {
                 Some((groups, ok, text, framed)) => {
                     r.soft("the app saw the drag and formed a group", groups == 1, format!("{groups} groups"));

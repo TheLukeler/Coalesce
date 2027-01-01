@@ -313,6 +313,8 @@ struct SeamDrag {
 /// How long the window in hand must be held over a title bar before the glass
 /// pours and a drop would merge the two.
 const MERGE_HOLD: f64 = 0.45;
+/// Slower than this, in design pixels a second, is holding still.
+const HOLD_SPEED: f64 = 90.0;
 /// Height of the strip along the top of a window that counts as its title
 /// bar, in design pixels.
 const TITLE_BAR: f64 = 40.0;
@@ -1158,6 +1160,13 @@ impl Engine {
         let Some(drag) = self.drag.as_ref() else { return false };
         let (id, speed, quiet) = (drag.id, drag.speed, drag.quiet_until);
         let scale = desk.scale(&rect);
+        // A snap already on offer comes first. The title bar under the
+        // cursor may well belong to some window far behind the two that are
+        // being put together.
+        if drag.proposal.is_some() && !self.merge.as_ref().is_some_and(|m| m.live && m.armed()) {
+            self.end_merge(Some(rect));
+            return false;
+        }
         let over = desk.cursor().filter(|_| !mods.bypass && self.cfg.enabled && self.now >= quiet).and_then(|c| {
             let w = desk.windows().into_iter().find(|w| w.id != id && w.rect.contains(c))?;
             let held = self.merge.as_ref().is_some_and(|m| m.live && m.target == w.id && m.armed());
@@ -1209,8 +1218,9 @@ impl Engine {
         m.held = rect;
         if !m.armed() {
             m.at = c.x;
-            // Sweeping past on the way to somewhere else does not count.
-            if speed < 500.0 * scale {
+            // It has to be held there. Passing over on the way to somewhere
+            // else does not count, however slowly.
+            if speed < HOLD_SPEED * scale {
                 m.hold = (m.hold + dt.clamp(0.0, 0.1) / MERGE_HOLD).min(1.0);
             } else {
                 m.hold = (m.hold - dt.clamp(0.0, 0.1) * 3.0).max(0.0);
@@ -2699,6 +2709,34 @@ pub(crate) mod tests {
             desk.apply(&c);
         }
         r
+    }
+
+    #[test]
+    fn a_title_bar_far_behind_does_not_take_over_a_snap() {
+        // Window 1 fills the screen behind the two being put together, and
+        // the cursor is over its title bar all the while.
+        let mut e = Engine::new(cfg());
+        let near = Rect::new(200.0, 0.0, 540.0, 500.0);
+        let start = Rect::new(900.0, 8.0, 300.0, 250.0);
+        let desk = FakeDesk::new(&[(2, start), (3, near), (1, Rect::new(0.0, 0.0, 2560.0, 1400.0))]);
+        desk.maximized.borrow_mut().push(1);
+        let mut t = 0.0;
+        e.drag_start(2, start, t);
+        // Slowly, a hundred pixels or so a second.
+        for x in (0..=75).map(|i| 900.0 - 2.0 * i as f64) {
+            t += 0.016;
+            let r = Rect::new(x, 8.0, 300.0, 250.0);
+            *desk.mouse.borrow_mut() = Some(Point::new(x + 150.0, 20.0));
+            desk.set(2, r);
+            let c = e.drag_update(r, Mods::default(), &desk, t);
+            desk.apply(&c);
+        }
+        let r = hold(&mut e, &desk, Point::new(900.0, 20.0), 1.5, &mut t);
+        let c = e.drag_end(r, Point::new(900.0, 20.0), Mods::default(), &desk, t);
+        desk.apply(&c);
+        settle(&mut e, &desk, &mut t);
+        assert!(e.group_of(2).is_some_and(|g| g.contains(3) && !g.contains(1)));
+        assert_eq!(desk.rect(1).w, 2560.0);
     }
 
     #[test]

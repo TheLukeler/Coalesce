@@ -35,8 +35,10 @@ pub fn docks() -> bool {
 
 fn set_docking(on: bool) {
     // For this sign-in only: nothing is written to the user's settings.
+    // The documentation puts the value in the pointer; Windows reads the
+    // number. Give both.
     let value = Some(on as usize as *mut core::ffi::c_void);
-    if let Err(e) = unsafe { SystemParametersInfoW(SPI_SETDOCKMOVING, 0, value, SPIF_SENDCHANGE) } {
+    if let Err(e) = unsafe { SystemParametersInfoW(SPI_SETDOCKMOVING, on as u32, value, SPIF_SENDCHANGE) } {
         crate::log!("could not switch docking at the screen edges {}: {e}", if on { "on" } else { "off" });
     }
 }

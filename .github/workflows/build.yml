@@ -42,6 +42,7 @@ jobs:
         shell: pwsh
         timeout-minutes: 6
         run: |
+          $env:COALESCE_TRACE = "1"
           $exe = "target\x86_64-pc-windows-msvc\release\coalesce.exe"
           $report = Join-Path $env:RUNNER_TEMP "selftest.txt"
           $p = Start-Process -FilePath $exe -ArgumentList "--self-test", "`"$report`"" -PassThru
@@ -49,7 +50,7 @@ jobs:
           if (-not $p.WaitForExit(240000)) { $p.Kill(); Write-Host "self-test timed out" }
           if (Test-Path $report) { Get-Content $report } else { Write-Host "no report was written" }
           $log = Join-Path $env:APPDATA "Coalesce\coalesce.log"
-          if (Test-Path $log) { Write-Host "--- log ---"; Get-Content $log -Tail 80 }
+          if (Test-Path $log) { Write-Host "--- log ---"; Get-Content $log -Tail 400 }
           if ($p.ExitCode -ne 0) { exit 1 }
       - name: Update test (replace itself and restart)
         shell: pwsh

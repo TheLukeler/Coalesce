@@ -228,32 +228,49 @@ fn layout_matches(engine: &Engine) -> (bool, String) {
     (ok, text)
 }
 
-/// What a click at `at` would land on, and the state of things around it.
-fn describe_mouse(at: Point, b: HWND) -> String {
+/// Whether Windows draws windows while they are dragged, rather than just an
+/// outline. On for ordinary PCs, off on servers such as build machines.
+fn full_window_drag() -> bool {
     use windows::core::BOOL;
-    use windows::Win32::Foundation::POINT;
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetAncestor, GetClassNameW, SystemParametersInfoW, WindowFromPoint, GA_ROOT, SPI_GETDRAGFULLWINDOWS,
-        SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+        SystemParametersInfoW, SPI_GETDRAGFULLWINDOWS, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
     };
+    let mut full = BOOL(0);
     unsafe {
-        let hit = GetAncestor(WindowFromPoint(POINT { x: at.x as i32, y: at.y as i32 }), GA_ROOT);
-        let mut class = [0u16; 128];
-        let n = GetClassNameW(hit, &mut class).max(0) as usize;
-        let mut full = BOOL(0);
         let _ = SystemParametersInfoW(
             SPI_GETDRAGFULLWINDOWS,
             0,
             Some(&mut full as *mut BOOL as *mut core::ffi::c_void),
             SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
         );
+    }
+    full.as_bool()
+}
+
+fn set_full_window_drag(on: bool) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SystemParametersInfoW, SPIF_SENDCHANGE, SPI_SETDRAGFULLWINDOWS,
+    };
+    unsafe {
+        let _ = SystemParametersInfoW(SPI_SETDRAGFULLWINDOWS, on as u32, None, SPIF_SENDCHANGE);
+    }
+}
+
+/// What a click at `at` would land on, and the state of things around it.
+fn describe_mouse(at: Point, b: HWND) -> String {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GetClassNameW, WindowFromPoint, GA_ROOT};
+    unsafe {
+        let hit = GetAncestor(WindowFromPoint(POINT { x: at.x as i32, y: at.y as i32 }), GA_ROOT);
+        let mut class = [0u16; 128];
+        let n = GetClassNameW(hit, &mut class).max(0) as usize;
         format!(
             "cursor {:?}, aimed at {at:?}, under that point: {} ({}), B in front: {}, windows drawn while dragged: {}",
             wm::cursor(),
             if hit == b { "B".to_string() } else { format!("{:#x}", hit.0 as usize) },
             String::from_utf16_lossy(&class[..n]),
             wm::foreground() == Some(b),
-            full.as_bool()
+            full_window_drag()
         )
     }
 }
@@ -446,6 +463,10 @@ pub fn run(report_path: Option<PathBuf>) -> i32 {
     place(b, &b_home);
     pump(500);
     let updater = Updater::new();
+    let drew_windows = full_window_drag();
+    if !drew_windows {
+        set_full_window_drag(true);
+    }
     match start_app(&settings, &updater, true) {
         None => r.soft("start the app for the mouse test", false, ""),
         Some(main) => {
@@ -517,6 +538,9 @@ pub fn run(report_path: Option<PathBuf>) -> i32 {
                 let _ = PostMessageW(Some(main), WM_CLOSE, WPARAM(0), LPARAM(0));
             }
             message_loop();
+            if !drew_windows {
+                set_full_window_drag(false);
+            }
             stop_app();
             let moved = !before.approx_eq(&b_home, 4.0);
             r.soft("real mouse input moved window B", moved, format!("B was at {before:?}"));

@@ -121,6 +121,16 @@ impl Report {
         ok
     }
 
+    /// A real check when `counts`, otherwise only worth knowing: what follows
+    /// a mouse drag means nothing where the machine refused the mouse input.
+    fn judge(&mut self, counts: bool, name: &str, ok: bool, detail: impl Into<String>) {
+        if counts {
+            self.check(name, ok, detail);
+        } else {
+            self.soft(name, ok, detail);
+        }
+    }
+
     /// Something worth knowing that should not fail the build on its own.
     fn soft(&mut self, name: &str, ok: bool, detail: impl Into<String>) {
         let detail = detail.into();
@@ -473,7 +483,9 @@ pub fn run(report_path: Option<PathBuf>) -> i32 {
             unsafe {
                 let _ = SetForegroundWindow(b);
             }
-            let grab = Point::new(b_home.x + b_home.w / 2.0, b_home.y + 12.0 * scale);
+            // Clear of the icon on the left and of the three buttons on the
+            // right, which on Windows 11 take up half of a window this size.
+            let grab = Point::new(b_home.x + 64.0 * scale, b_home.y + 14.0 * scale);
             let drop_at = Point::new(grab.x - (b_home.x - (a_home.right() + 10.0)), grab.y);
             let driver = std::thread::spawn(move || {
                 let sleep = |ms| std::thread::sleep(Duration::from_millis(ms));
@@ -546,11 +558,12 @@ pub fn run(report_path: Option<PathBuf>) -> i32 {
             r.soft("real mouse input moved window B", moved, format!("B was at {before:?}"));
             match outcome {
                 Some((groups, ok, text, framed)) => {
-                    r.soft("the app saw the drag and formed a group", groups == 1, format!("{groups} groups"));
-                    r.soft("windows are where the engine put them after a real drag", groups == 1 && ok, text);
+                    r.judge(moved, "the app saw the drag and formed a group", groups == 1, format!("{groups} groups"));
+                    r.judge(moved, "windows are where the engine put them after a real drag", groups == 1 && ok, text);
                     let (ok, text) = framed.unwrap_or((false, "no group to frame".into()));
-                    r.soft("the running app keeps a frame of glass on that group", ok, text);
-                    r.soft(
+                    r.judge(moved, "the running app keeps a frame of glass on that group", ok, text);
+                    r.judge(
+                        moved,
                         "a grouped window moved without a drag is noticed and leaves its group",
                         grouped && noticed.is_some(),
                         match noticed {

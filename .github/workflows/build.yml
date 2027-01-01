@@ -1,13 +1,15 @@
 name: Build
 
 # Every push is built and tested on real Windows and macOS machines.
-# Pushing a tag like v0.1.0 also publishes a release, which is what installed
-# copies of the app look at when they check for updates.
+# A tag like v0.1.0 (the "v" is optional) also publishes a release, which is
+# what installed copies of the app look at when they check for updates. If the
+# release for this version was made by hand and has no files yet, the next
+# build of main fills it in. A release that has its files is never changed.
 
 on:
   push:
     branches: [main]
-    tags: ["v*"]
+    tags: ["v[0-9]*", "[0-9]*"]
   pull_request:
   workflow_dispatch:
 
@@ -230,7 +232,7 @@ jobs:
 
   release:
     name: Release
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/') || github.ref == 'refs/heads/main'
     needs: [test, windows, macos]
     runs-on: ubuntu-latest
     steps:
@@ -239,18 +241,38 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-      - name: Check the tag matches the version in Cargo.toml
+      - name: Decide what to publish
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
-          if [ "v$VERSION" != "$GITHUB_REF_NAME" ]; then
-            echo "Tag $GITHUB_REF_NAME does not match Cargo.toml version $VERSION" >&2
-            exit 1
+          TAG=""
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            if [ "${GITHUB_REF_NAME#v}" != "$VERSION" ]; then
+              echo "Tag $GITHUB_REF_NAME does not match Cargo.toml version $VERSION" >&2
+              exit 1
+            fi
+            TAG="$GITHUB_REF_NAME"
+          else
+            # On main: is there a release for this version waiting for files?
+            for t in "v$VERSION" "$VERSION"; do
+              if files="$(gh release view "$t" --json assets --jq '.assets[].name' 2>/dev/null)"; then
+                grep -qx latest.json <<<"$files" || TAG="$t"
+                break
+              fi
+            done
           fi
+          echo "version $VERSION, publishing to: ${TAG:-nothing}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
       - name: Write the update manifest
+        if: steps.plan.outputs.tag != ''
+        env:
+          TAG: ${{ steps.plan.outputs.tag }}
         run: |
           python3 - <<'PY'
           import hashlib, json, os
-          tag = os.environ["GITHUB_REF_NAME"]
+          tag = os.environ["TAG"]
           base = f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/releases/download/{tag}"
           def asset(name):
               data = open(f"dist/{name}", "rb").read()
@@ -267,17 +289,15 @@ jobs:
           print(json.dumps(manifest, indent=2))
           PY
       - name: Publish
+        if: steps.plan.outputs.tag != ''
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.plan.outputs.tag }}
         run: |
-          # The release may already exist: making one on GitHub's own page is
-          # what creates the tag that starts this. Then just add the files.
-          if ! gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release create "$GITHUB_REF_NAME" \
-              --title "Coalesce ${GITHUB_REF_NAME#v}" \
-              --generate-notes
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "Coalesce ${TAG#v}" --generate-notes
           fi
           # The manifest goes last, so no installed copy is pointed at a file
           # that is not there yet.
-          gh release upload "$GITHUB_REF_NAME" dist/Coalesce.exe dist/Coalesce-mac.zip --clobber
-          gh release upload "$GITHUB_REF_NAME" dist/latest.json --clobber
+          gh release upload "$TAG" dist/Coalesce.exe dist/Coalesce-mac.zip --clobber
+          gh release upload "$TAG" dist/latest.json --clobber

@@ -166,6 +166,21 @@ jobs:
           VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
           scripts/package-mac.sh dist/Coalesce-universal "$VERSION" dist
           lipo -info dist/Coalesce.app/Contents/MacOS/Coalesce
+      - name: Allow the app to move windows on this machine (best effort)
+        continue-on-error: true
+        run: |
+          # Most of the self-test needs the Accessibility permission, which a
+          # person grants in System Settings. On a build machine, try to grant
+          # it directly. If that is not possible the self-test says which
+          # steps it skipped.
+          DB="/Library/Application Support/com.apple.TCC/TCC.db"
+          csrutil status || true
+          for client in "com.thelukeler.coalesce" "$PWD/dist/Coalesce.app/Contents/MacOS/Coalesce"; do
+            kind=0
+            case "$client" in /*) kind=1 ;; esac
+            sudo sqlite3 "$DB" "INSERT OR REPLACE INTO access (service, client, client_type, auth_value, auth_reason, auth_version, indirect_object_identifier, flags) VALUES ('kTCCServiceAccessibility', '$client', $kind, 2, 4, 1, 'UNUSED', 0);" || true
+          done
+          sudo sqlite3 "$DB" "SELECT client, client_type, auth_value FROM access WHERE service = 'kTCCServiceAccessibility';" || true
       - name: Self-test on a real desktop
         timeout-minutes: 6
         run: |

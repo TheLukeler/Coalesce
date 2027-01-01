@@ -270,7 +270,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" \
-            dist/Coalesce.exe dist/Coalesce-mac.zip dist/latest.json \
-            --title "Coalesce ${GITHUB_REF_NAME#v}" \
-            --generate-notes
+          # The release may already exist: making one on GitHub's own page is
+          # what creates the tag that starts this. Then just add the files.
+          if ! gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release create "$GITHUB_REF_NAME" \
+              --title "Coalesce ${GITHUB_REF_NAME#v}" \
+              --generate-notes
+          fi
+          # The manifest goes last, so no installed copy is pointed at a file
+          # that is not there yet.
+          gh release upload "$GITHUB_REF_NAME" dist/Coalesce.exe dist/Coalesce-mac.zip --clobber
+          gh release upload "$GITHUB_REF_NAME" dist/latest.json --clobber

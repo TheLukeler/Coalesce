@@ -225,11 +225,11 @@ impl Approach {
             return (0.0, 0.08, self.grow.x, 0.0);
         }
         if self.snapping {
-            return (PULL_JOINED, 0.62, 1.0, 1.0);
+            return (PULL_JOINED, 0.26, 1.0, 1.0);
         }
         let n = self.nearness;
         let reach = 1.0 - (1.0 - n).powi(3);
-        (0.985 * reach, (0.5 + 0.12 * n) * self.thin, 0.4 + 0.6 * n, 0.3 + 0.7 * n)
+        (0.985 * reach, (0.06 + 0.12 * n) * self.thin, 0.4 + 0.6 * n, 0.3 + 0.7 * n)
     }
 }
 
@@ -1973,7 +1973,7 @@ pub(crate) mod tests {
         let scene = last_glass(&all, 0).flatten().expect("no glass");
         let ghost = scene.shapes.iter().find(|s| s.kind == ShapeKind::Ghost).unwrap();
         assert_eq!(ghost.rect, Rect::new(908.0, 100.0, 300.0, 600.0));
-        assert!(scene.links[0].pull > 1.5 && scene.links[0].spread > 0.4, "{:?}", scene.links[0]);
+        assert!(scene.links[0].pull > 1.5 && scene.links[0].spread > 0.2, "{:?}", scene.links[0]);
         assert_eq!((scene.shapes[0].strength, scene.shapes[0].band), (1.0, 4.0));
     }
 

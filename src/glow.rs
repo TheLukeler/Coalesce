@@ -145,7 +145,7 @@ const GHOST_EDGE: f32 = 1.6;
 const GHOST_EDGE_ALPHA: f32 = 0.62;
 /// How much the middle of a bridge out-pulls its ends. Makes a stretched
 /// bridge neck in the middle before it lets go.
-const DOME: f32 = 0.12;
+const DOME: f32 = 0.5;
 
 /// Direction the light comes from (unit vector, y down): upper left.
 const LIGHT: (f32, f32) = (-0.5, -0.866);
@@ -230,8 +230,10 @@ impl Lk {
         let along = if u <= self.lp {
             1.0
         } else {
+            // A long, soft shoulder: the liquid gathers into a rounded drop
+            // rather than a slab with ends.
             let q = 1.0 - (u - self.lp) / self.w;
-            q * q * (3.0 - 2.0 * q)
+            q * q * q * (q * (q * 6.0 - 15.0) + 10.0)
         };
         let across = if t < self.t0 {
             1.0 - (self.t0 - t) / self.pad
@@ -673,7 +675,7 @@ fn measure_link(scene: &GlowScene, l: &Link, b: &Rect, s: f32) -> Option<Lk> {
         return None;
     }
     let (half, clear) = (half as f32, clear as f32);
-    let w = (0.28 * half).max(0.55 * clear).clamp(10.0 * s, 84.0 * s);
+    let w = (0.7 * half).max(1.3 * clear).clamp(28.0 * s, 170.0 * s);
     Some(Lk {
         a: l.a,
         b: l.b,

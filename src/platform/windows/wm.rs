@@ -15,8 +15,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_MENU, VK_
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetCursorPos, GetWindow, GetWindowLongPtrW, GetWindowRect,
     GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, SetWindowPos,
-    ShowWindowAsync, GWL_EXSTYLE, GWL_STYLE, GW_OWNER, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_MINIMIZE, SW_SHOWNOACTIVATE, WS_CHILD,
+    SetWindowPlacement, ShowWindow, ShowWindowAsync, WINDOWPLACEMENT, GWL_EXSTYLE, GWL_STYLE, GW_OWNER, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_MINIMIZE, SW_RESTORE, SW_SHOWNOACTIVATE, WS_CHILD,
     WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_THICKFRAME,
 };
 
@@ -280,6 +280,34 @@ pub fn can_move(hwnd: HWND) -> bool {
     allowed
 }
 
+/// Take a window out of the maximized state straight to `rect`, rather than
+/// by way of whatever size it had before it was maximized.
+pub fn unmaximize(hwnd: HWND, rect: &Rect) {
+    let mut place = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+    // Placements count from the corner of the main screen's work area. The
+    // frame is put exactly right straight afterwards by `set_frame`.
+    let origin = monitor_info(&RECT { left: 0, top: 0, right: 1, bottom: 1 })
+        .map(|(_, i)| (i.rcWork.left - i.rcMonitor.left, i.rcWork.top - i.rcMonitor.top))
+        .unwrap_or((0, 0));
+    let want = to_win(rect);
+    place.showCmd = SW_SHOWNOACTIVATE.0 as u32;
+    place.rcNormalPosition = RECT {
+        left: want.left - origin.0,
+        top: want.top - origin.1,
+        right: want.right - origin.0,
+        bottom: want.bottom - origin.1,
+    };
+    if let Err(e) = unsafe { SetWindowPlacement(hwnd, &place) } {
+        crate::log!("could not take {:#x} out of the maximized state: {e}", hwnd.0 as isize);
+    }
+    if is_maximized(hwnd) {
+        // Asked politely it stayed as it was. This may also give it the
+        // keyboard, which is why it is not the first choice.
+        crate::log!("window {:#x} is still maximized; restoring it", hwnd.0 as isize);
+        let _ = unsafe { ShowWindow(hwnd, SW_RESTORE) };
+    }
+}
+
 /// Put the visible frame of a window exactly at `rect`.
 pub fn set_frame(hwnd: HWND, rect: &Rect) {
     if is_maximized(hwnd) || is_minimized(hwnd) {
@@ -452,6 +480,25 @@ impl Desktop for WinDesk {
 
     fn can_manage(&self, id: WinId) -> bool {
         can_manage(hwnd_of(id))
+    }
+
+    fn cursor(&self) -> Option<Point> {
+        Some(cursor())
+    }
+
+    fn can_merge(&self, id: WinId) -> bool {
+        let hwnd = hwnd_of(id);
+        // A maximized window can measure as full screen when the taskbar
+        // hides itself, but it still has a title bar to drop things on.
+        !is_minimized(hwnd) && (is_maximized(hwnd) || !is_fullscreen(hwnd)) && can_move(hwnd)
+    }
+
+    fn is_maximized(&self, id: WinId) -> bool {
+        is_maximized(hwnd_of(id))
+    }
+
+    fn edge_maximizes(&self) -> bool {
+        super::snap::docks()
     }
 
     fn work_area(&self, near: &Rect) -> Rect {

@@ -3,7 +3,9 @@
 
 pub mod install;
 pub mod overlay;
+pub mod seams;
 pub mod selftest;
+pub mod snap;
 pub mod tray;
 pub mod wm;
 
@@ -33,11 +35,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use self::overlay::Glass;
+use self::seams::Seams;
 use self::tray::{Item, Tray, MAIN_CLASS, WM_TRAY};
 use self::wm::{hwnd_of, id_of, WinDesk};
 use super::Clock;
 use crate::config::{Settings, VERSION};
-use crate::engine::{Command, Engine, Mods};
+use crate::engine::{Command, Desktop, Engine, Mods, Seam};
+use crate::geom::{Axis, Point};
 use crate::glow::GlowScene;
 use crate::layout::WinId;
 use crate::update::{Schedule, Updater};
@@ -58,16 +62,26 @@ const ID_ANIMATE: u32 = 12;
 const ID_GROUP_MIN: u32 = 13;
 const ID_GROUP_RAISE: u32 = 14;
 const ID_FRAME: u32 = 15;
+const ID_SNAP: u32 = 16;
 
 /// How fast, in design pixels a second, a group can be dragged before its
 /// frame is faded rather than shown trailing behind the windows.
 const FOLLOW_SPEED: f64 = 1300.0;
 const ID_UNGROUP: u32 = 20;
+const ID_RESCUE: u32 = 21;
 const ID_AUTOSTART: u32 = 30;
 const ID_UPDATE: u32 = 31;
 const ID_LOG: u32 = 32;
 const ID_HELP: u32 = 33;
 const ID_QUIT: u32 = 40;
+
+/// The mouse button is down on a seam.
+struct SeamPress {
+    seam: Seam,
+    from: Point,
+    /// It has moved far enough to be a drag rather than a click.
+    dragging: bool,
+}
 
 struct App {
     hwnd: HWND,
@@ -77,6 +91,8 @@ struct App {
     settings: Settings,
     corner_radius: f64,
     glass: Glass,
+    seams: Seams,
+    seam_press: Option<SeamPress>,
     tray: Tray,
     /// The window the user is moving or resizing right now.
     drag: Option<HWND>,
@@ -168,6 +184,7 @@ fn apply(cmds: Vec<Command>, glass: &mut Glass) {
             Command::SetFrame { id, rect, .. } => wm::set_frame(hwnd_of(id), &rect),
             Command::Minimize(id) => wm::minimize(hwnd_of(id)),
             Command::Restore(id) => wm::restore(hwnd_of(id)),
+            Command::Unmaximize { id, rect } => wm::unmaximize(hwnd_of(id), &rect),
             Command::Raise { ids, leader } => {
                 wm::raise_behind(&ids, hwnd_of(leader));
                 raised = true;
@@ -298,6 +315,9 @@ impl App {
     /// and if it starts to move, treats that as a drag as well.
     fn watch_for_drag(&mut self) {
         let down = wm::primary_button_down();
+        if self.seam_press.is_some() {
+            return;
+        }
         if !down {
             self.watch_spent = false;
             self.watch = None;
@@ -377,7 +397,100 @@ impl App {
         apply(cmds, &mut self.glass);
     }
 
+    /// Keep a strip for the mouse along every seam.
+    fn sync_seams(&mut self) {
+        let list: Vec<(Seam, Option<HWND>)> = self
+            .engine
+            .seams()
+            .into_iter()
+            .map(|s| {
+                let members: Vec<HWND> = self
+                    .engine
+                    .groups()
+                    .iter()
+                    .find(|g| g.id == s.gid)
+                    .map(|g| g.members().into_iter().map(hwnd_of).collect())
+                    .unwrap_or_default();
+                let over = members
+                    .iter()
+                    .all(|h| wm::on_show(*h))
+                    .then(|| self.glass.window_of(s.gid).or_else(|| wm::highest(&members)))
+                    .flatten();
+                (s, over)
+            })
+            .collect();
+        let desk = WinDesk::new();
+        self.seams.sync(&list, |r| desk.scale(r));
+    }
+
+    fn seam_press(&mut self, strip: HWND) {
+        if let Some(seam) = self.seams.seam_of(strip) {
+            self.seam_press = Some(SeamPress { seam, from: wm::cursor(), dragging: false });
+        }
+    }
+
+    fn seam_move(&mut self) {
+        let now = self.now();
+        let at = wm::cursor();
+        let Some(p) = self.seam_press.as_mut() else { return };
+        let by = match p.seam.side.axis() {
+            Axis::H => at.x - p.from.x,
+            Axis::V => at.y - p.from.y,
+        };
+        if !p.dragging {
+            if by.abs() < 4.0 * WinDesk::new().scale(&p.seam.rect) {
+                return;
+            }
+            p.dragging = true;
+            let seam = p.seam;
+            self.engine.seam_start(&seam, now);
+        }
+        let cmds = self.engine.seam_to(by, now);
+        self.execute(cmds);
+        self.sync_timers();
+    }
+
+    /// The button came up on a seam (`clicked`), or the press was cut short.
+    fn seam_release(&mut self, clicked: bool) {
+        let now = self.now();
+        let Some(p) = self.seam_press.take() else { return };
+        let cmds = if p.dragging {
+            self.engine.seam_end(now)
+        } else if clicked {
+            self.engine.break_seam(&p.seam, &WinDesk::new(), now)
+        } else {
+            return;
+        };
+        self.execute(cmds);
+        self.sync_timers();
+    }
+
+    /// Windows' own Snap is off while we are on, unless told otherwise.
+    fn sync_snap(&mut self) {
+        if !(self.settings.replace_snap && self.settings.enabled) {
+            self.give_back_snap();
+            return;
+        }
+        if self.settings.snap_before.is_none() {
+            // Written down before anything is changed, so that it can be put
+            // right even if we are cut off.
+            self.settings.snap_before = Some(snap::current());
+            self.settings.save();
+        }
+        snap::pause();
+        crate::log!("standing in for Windows Snap; before: {:?}", self.settings.snap_before);
+    }
+
+    fn give_back_snap(&mut self) {
+        if let Some(before) = self.settings.snap_before.take() {
+            snap::resume(&before);
+            crate::log!("Windows Snap is as it was: {before:?}");
+            self.settings.save();
+        }
+    }
+
     fn sync_timers(&mut self) {
+        self.sync_seams();
         self.sync_move_hook();
         let want = self.drag.is_some() || self.watch.is_some() || self.engine.wants_ticks();
         if want == self.ticking {
@@ -481,8 +594,10 @@ impl App {
             Item::Check { id: ID_ANIMATE, text: "Animate windows", checked: s.animate },
             Item::Check { id: ID_GROUP_MIN, text: "Minimize a group together", checked: s.group_minimize },
             Item::Check { id: ID_GROUP_RAISE, text: "Bring a group forward together", checked: s.group_raise },
+            Item::Check { id: ID_SNAP, text: "Replace Windows Snap", checked: s.replace_snap },
             Item::Separator,
             Item::Action { id: ID_UNGROUP, text: "Ungroup all windows" },
+            Item::Action { id: ID_RESCUE, text: "Bring lost windows back" },
             Item::Separator,
             Item::Check { id: ID_AUTOSTART, text: "Start when I sign in", checked: install::autostart_enabled() },
             Item::Action { id: ID_UPDATE, text: "Check for updates" },
@@ -502,12 +617,24 @@ impl App {
 
     fn on_menu(&mut self, id: u32) {
         match id {
-            ID_ENABLED => self.settings.enabled = !self.settings.enabled,
+            ID_ENABLED => {
+                self.settings.enabled = !self.settings.enabled;
+                self.sync_snap();
+            }
             ID_GLOW => self.settings.glow = !self.settings.glow,
             ID_FRAME => self.settings.frame = !self.settings.frame,
             ID_ANIMATE => self.settings.animate = !self.settings.animate,
             ID_GROUP_MIN => self.settings.group_minimize = !self.settings.group_minimize,
             ID_GROUP_RAISE => self.settings.group_raise = !self.settings.group_raise,
+            ID_SNAP => {
+                self.settings.replace_snap = !self.settings.replace_snap;
+                self.sync_snap();
+            }
+            ID_RESCUE => {
+                let (n, cmds) = self.engine.bring_back_all(&WinDesk::new(), self.now());
+                crate::log!("brought {n} lost windows back");
+                self.execute(cmds);
+            }
             ID_UNGROUP => {
                 let cmds = self.engine.ungroup_all(self.now());
                 self.execute(cmds);
@@ -665,6 +792,8 @@ fn start_app(settings: &Settings, updater: &Updater, quiet: bool) -> Option<HWND
         engine: Engine::new(settings.engine_config(corner_radius, FOLLOW_SPEED)),
         corner_radius,
         glass: Glass::new(instance),
+        seams: Seams::new(instance),
+        seam_press: None,
         tray: Tray::new(hwnd, !quiet),
         drag: None,
         drag_watched: false,
@@ -716,6 +845,7 @@ fn message_loop() {
 fn stop_app() {
     let app = APP.with(|cell| cell.borrow_mut().take());
     if let Some(mut app) = app {
+        app.give_back_snap();
         app.unhook_moves();
         for h in app.hooks.drain(..) {
             unsafe {
@@ -808,6 +938,7 @@ pub fn run() -> i32 {
     if settings.launch_at_login.is_none() && !install::portable(&args) {
         first_run();
     }
+    with_app(|app| app.sync_snap());
     if settings.auto_update {
         updater.check_in_background();
     }

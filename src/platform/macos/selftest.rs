@@ -241,6 +241,35 @@ fn post_mouse(kind: CGEventType, at: Point) -> bool {
     }
 }
 
+/// A press of the real mouse, from `from` to `to`, with the running app's
+/// timers stood in for.
+fn press_and_drag(mtm: MainThreadMarker, from: Point, to: Point) {
+    let driver = std::thread::spawn(move || {
+        let sleep = |ms| std::thread::sleep(Duration::from_millis(ms));
+        post_mouse(CGEventType::MouseMoved, from);
+        sleep(300);
+        post_mouse(CGEventType::LeftMouseDown, from);
+        sleep(120);
+        if from != to {
+            for i in 1..=20 {
+                let t = i as f64 / 20.0;
+                post_mouse(CGEventType::LeftMouseDragged, Point::new(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t));
+                sleep(40);
+            }
+        }
+        post_mouse(CGEventType::LeftMouseUp, to);
+    });
+    let mut until = None;
+    while until.is_none_or(|u| Instant::now() < u) {
+        pump(mtm, 16);
+        with_app(|app| app.tick());
+        if until.is_none() && driver.is_finished() {
+            until = Some(Instant::now() + Duration::from_millis(1800));
+        }
+    }
+    let _ = driver.join();
+}
+
 // ----------------------------------------------------------------------
 // The test
 // ----------------------------------------------------------------------
@@ -442,6 +471,61 @@ pub fn run(mtm: MainThreadMarker, report_path: Option<PathBuf>) -> i32 {
     r.check("a window pulled far out tears free", engine.groups().is_empty(), format!("{} groups", engine.groups().len()));
     r.check("and the frame goes with the group", rig.glass.covers(gid, &rig.screens).is_none(), "");
 
+    // Merge, and send one of the two full screen straight away. They part,
+    // and the other stays where it can be reached.
+    rig.place(a, &a_home);
+    rig.place(b, &b_home);
+    pump(mtm, 500);
+    rig.drag(&mut engine, b, Rect::new(a_home.right() + 12.0, b_home.y, b_home.w, b_home.h), none);
+    let joined = engine.groups().len() == 1;
+    rig.ax.with(a, |w| w.set_fullscreen(true));
+    for _ in 0..14 {
+        pump(mtm, 250);
+        rig.run(&mut engine, |e, desk, now| e.validate(desk, now));
+        rig.run(&mut engine, |e, desk, now| e.tick(desk, now));
+    }
+    let full = rig.ax.with(a, |w| w.is_fullscreen()) == Some(true);
+    let rb = rect_of(b);
+    let text = format!("joined: {joined}, full screen: {full}, {} groups, B {rb:?}", engine.groups().len());
+    let reachable = rb.x < work.right() - 40.0 && rb.right() > work.x + 40.0 && rb.y >= work.y - 4.0 && rb.y < work.bottom() - 20.0;
+    r.soft("sending a merged window full screen parts the two", full && engine.groups().is_empty(), text.clone());
+    r.check("and leaves the other within reach", reachable, text);
+    rig.ax.with(a, |w| w.set_fullscreen(false));
+    pump(mtm, 2500);
+    let now = rig.clock.now();
+    rig.run(&mut engine, |e, _, _| e.ungroup_all(now));
+    rig.settle(&mut engine);
+
+    // Hold B over the title bar of an A that fills the screen, and let go.
+    rig.place(a, &work);
+    pump(mtm, 500);
+    let bar = Point::new(work.x + work.w * 0.5, work.y + 18.0);
+    let over = Rect::new(bar.x - 130.0, work.y, 260.0, 220.0);
+    post_mouse(CGEventType::MouseMoved, bar);
+    pump(mtm, 300);
+    let at = desk::cursor(&rig.screens);
+    let aimed = (at.x - bar.x).abs() < 4.0 && (at.y - bar.y).abs() < 4.0;
+    engine.drag_start(b as WinId, rect_of(b), rig.clock.now());
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_millis(1600) {
+        rig.place(b, &over);
+        pump(mtm, 30);
+        let rect = rect_of(b);
+        rig.run(&mut engine, |e, desk, now| e.drag_update(rect, none, desk, now));
+    }
+    let poured = rig.glass.covers(0, &rig.screens);
+    r.soft("glass pours over a full-size window while another is held on its title bar", aimed && poured == Some(true), format!("mouse there: {aimed}, {poured:?}"));
+    let rect = rect_of(b);
+    rig.run(&mut engine, |e, desk, now| e.drag_end(rect, bar, none, desk, now));
+    rig.settle(&mut engine);
+    let (ok, text) = layout_matches(&engine);
+    let (ra, rb) = (rect_of(a), rect_of(b));
+    let halves = (ra.w - rb.w).abs() <= 3.0 && rb.x > ra.right() && ra.w + rb.w > work.w * 0.9;
+    r.soft("letting go puts them side by side, the dragged one on the right", engine.groups().len() == 1 && ok && halves, format!("A {ra:?} B {rb:?}{text}"));
+    let now = rig.clock.now();
+    rig.run(&mut engine, |e, _, _| e.ungroup_all(now));
+    rig.settle(&mut engine);
+
     // 10. The whole app, driven by real mouse events. This is the only step
     //     that exercises the mouse monitor. It warns instead of failing,
     //     because a build machine's desktop may not accept injected input.
@@ -492,6 +576,25 @@ pub fn run(mtm: MainThreadMarker, report_path: Option<PathBuf>) -> i32 {
             r.soft("windows are where the engine put them after a real drag", groups == 1 && ok, text);
         }
         None => r.soft("read the app state after the mouse test", false, ""),
+    }
+
+    // 11. Take hold of the seam and drag it, then click it.
+    let seam = || with_app(|app| app.engine.seams().first().map(|s| (s.rect.center(), app.seams.showing()))).flatten();
+    let groups = || with_app(|app| app.engine.groups().len()).unwrap_or(0);
+    if let Some((at, strips)) = seam() {
+        let wide = rect_of(a).w;
+        press_and_drag(mtm, at, Point::new(at.x + 60.0, at.y));
+        let now_wide = rect_of(a).w;
+        r.soft(
+            "dragging the seam with the mouse resizes both windows",
+            groups() == 1 && (now_wide - wide - 60.0).abs() <= 4.0,
+            format!("{strips} strips, A went from {wide} to {now_wide} wide, {} groups", groups()),
+        );
+    }
+    if let Some((at, strips)) = seam() {
+        press_and_drag(mtm, at, at);
+        let apart = rect_of(b).x - rect_of(a).right();
+        r.soft("clicking the seam breaks the two apart", groups() == 0 && apart > gap + 4.0, format!("{strips} strips, {} groups, now {apart} apart", groups()));
     }
 
     finish(r, report_path, kids)

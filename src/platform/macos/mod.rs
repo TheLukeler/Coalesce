@@ -11,6 +11,7 @@ pub mod desk;
 pub mod install;
 pub mod menu;
 pub mod overlay;
+pub mod seams;
 pub mod selftest;
 
 use std::cell::RefCell;
@@ -33,9 +34,11 @@ use self::ax::AxCache;
 use self::desk::{list_windows, window_rect, Listed, MacDesk, Screens};
 use self::menu::Menu;
 use self::overlay::Glass;
+use self::seams::Seams;
 use super::Clock;
 use crate::config::{Settings, VERSION};
-use crate::engine::{Command, Engine};
+use crate::engine::{Command, Engine, Seam};
+use crate::geom::{Axis, Point};
 use crate::glow::GlowScene;
 use crate::layout::WinId;
 use crate::update::{Schedule, Updater};
@@ -80,6 +83,14 @@ struct Press {
     last_update: f64,
 }
 
+/// The mouse button is down on a seam.
+struct SeamPress {
+    seam: Seam,
+    from: Point,
+    /// It has moved far enough to be a drag rather than a click.
+    dragging: bool,
+}
+
 struct App {
     mtm: MainThreadMarker,
     pid: i32,
@@ -89,6 +100,8 @@ struct App {
     ax: AxCache,
     screens: Screens,
     glass: Glass,
+    seams: Seams,
+    seam_press: Option<SeamPress>,
     corner_radius: f64,
     menu: Menu,
     press: Option<Press>,
@@ -138,6 +151,9 @@ fn apply(cmds: Vec<Command>, ax: &AxCache, glass: &mut Glass, screens: &Screens)
             Command::Restore(id) => {
                 ax.with(id as u32, |w| w.set_minimized(false));
             }
+            // Zoomed windows on macOS are just large; the frame that follows
+            // is all there is to it.
+            Command::Unmaximize { .. } => {}
             Command::Raise { ids, leader } => {
                 // Raise from the back forward so the leader ends on top.
                 for id in ids.iter().rev() {
@@ -276,22 +292,75 @@ impl App {
         if let Some(leader) = raised {
             self.front = Some(leader);
         }
-        if reorder {
+        if self.sync_seams() || reorder {
             self.restack_glass();
         }
+    }
+
+    /// Keep a strip for the mouse along every seam.
+    fn sync_seams(&mut self) -> bool {
+        let list = self
+            .engine
+            .seams()
+            .into_iter()
+            .filter_map(|s| Some((s, self.engine.groups().iter().find(|g| g.id == s.gid)?.members())))
+            .collect();
+        self.seams.sync(list, &self.screens)
+    }
+
+    fn seam_press(&mut self, strip: usize) {
+        if let Some(seam) = self.seams.seam_at(strip) {
+            self.seam_press = Some(SeamPress { seam, from: desk::cursor(&self.screens), dragging: false });
+        }
+    }
+
+    fn seam_move(&mut self) {
+        let now = self.now();
+        let at = desk::cursor(&self.screens);
+        let Some(p) = self.seam_press.as_mut() else { return };
+        let by = match p.seam.side.axis() {
+            Axis::H => at.x - p.from.x,
+            Axis::V => at.y - p.from.y,
+        };
+        if !p.dragging {
+            if by.abs() < 4.0 {
+                return;
+            }
+            p.dragging = true;
+            let seam = p.seam;
+            self.engine.seam_start(&seam, now);
+        }
+        let cmds = self.engine.seam_to(by, now);
+        self.execute(cmds);
+        self.sync_timer();
+    }
+
+    fn seam_release(&mut self) {
+        let now = self.now();
+        let Some(p) = self.seam_press.take() else { return };
+        let cmds = if p.dragging {
+            self.engine.seam_end(now)
+        } else {
+            let desk = MacDesk::new(&self.ax, &self.screens, self.pid);
+            self.engine.break_seam(&p.seam, &desk, now)
+        };
+        self.execute(cmds);
+        self.sync_timer();
     }
 
     /// Put every picture of glass back in its place among the windows on
     /// screen, and hide those whose windows are not there to be seen.
     fn restack_glass(&mut self) {
-        if self.glass.is_empty() {
+        if self.glass.is_empty() && self.seams.is_empty() {
             return;
         }
         let dragging = match self.press.as_ref().map(|p| p.state) {
             Some(PressState::Dragging(id)) => Some(id),
             _ => None,
         };
-        self.glass.restack(&desk::stack(self.pid, dragging));
+        let stack = desk::stack(self.pid, dragging);
+        self.glass.restack(&stack);
+        self.seams.restack(&stack);
     }
 
     /// Run the fast timer only while something is animating or being dragged.
@@ -325,6 +394,9 @@ impl App {
         let desk = MacDesk::new(&self.ax, &self.screens, self.pid);
         let cmds = self.engine.tick(&desk, now);
         self.execute(cmds);
+        if self.sync_seams() {
+            self.restack_glass();
+        }
         self.sync_timer();
     }
 
@@ -518,6 +590,12 @@ impl App {
                 let cmds = self.engine.ungroup_all(self.now());
                 self.execute(cmds);
             }
+            menu::ID_RESCUE => {
+                let desk = MacDesk::new(&self.ax, &self.screens, self.pid);
+                let (n, cmds) = self.engine.bring_back_all(&desk, self.now());
+                crate::log!("brought {n} lost windows back");
+                self.execute(cmds);
+            }
             menu::ID_LOGIN => {
                 let on = !install::login_item_enabled();
                 install::set_login_item(on);
@@ -639,6 +717,8 @@ fn install_app(mtm: MainThreadMarker, settings: &Settings, updater: &Updater) {
         ax: AxCache::default(),
         screens: Screens::read(mtm),
         glass: Glass::new(mtm),
+        seams: Seams::new(mtm),
+        seam_press: None,
         corner_radius,
         menu: Menu::new(mtm),
         press: None,

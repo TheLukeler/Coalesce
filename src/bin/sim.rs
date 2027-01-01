@@ -13,6 +13,8 @@
 //! Environment, for tuning the look:
 //!   COALESCE_SIM_BG=file.png     use this picture as the wallpaper
 //!   COALESCE_SIM_ONLY=90,200-260 only write these frames
+//!   COALESCE_SIM_SCENE=merge     hold a window over the title bar of one that
+//!                                fills the screen, then click the seam
 //!   COALESCE_SIM_LAG=0           show everything at once instead
 //!   COALESCE_SIM_FPS=240         frames per second of the script (60);
 //!                                played back at 60 this is slow motion
@@ -53,6 +55,7 @@ struct Layer {
 struct Desk {
     wins: RefCell<Vec<Win>>,
     layers: RefCell<HashMap<u32, Layer>>,
+    cursor: std::cell::Cell<Point>,
     scale: f64,
     /// (renders, moves without a render, total milliseconds)
     drawn: RefCell<(usize, usize, Vec<f64>)>,
@@ -74,7 +77,7 @@ impl Desk {
     fn apply(&self, cmds: &[Command]) {
         for c in cmds {
             match c {
-                Command::SetFrame { id, rect, .. } => self.set(*id, *rect),
+                Command::SetFrame { id, rect, .. } | Command::Unmaximize { id, rect } => self.set(*id, *rect),
                 Command::Glass { layer, scene: None, .. } => {
                     self.layers.borrow_mut().remove(layer);
                 }
@@ -138,6 +141,9 @@ impl Desktop for Desk {
     }
     fn can_manage(&self, _id: WinId) -> bool {
         true
+    }
+    fn cursor(&self) -> Option<Point> {
+        Some(self.cursor.get())
     }
     fn work_area(&self, _near: &Rect) -> Rect {
         Rect::new(0.0, 28.0 * self.scale, W as f64, H as f64 - 28.0 * self.scale)
@@ -323,11 +329,13 @@ impl Canvas {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum Kind {
     Move,
     /// Drag the right edge of the window.
     ResizeRight,
+    /// Press and let go in the gap on the right of the window.
+    ClickSeam,
 }
 
 /// One drag, from pressing the mouse to letting go. `path` is where the
@@ -363,6 +371,7 @@ fn grab_point(kind: Kind, r: &Rect, s: f64) -> Point {
     match kind {
         Kind::Move => Point::new(r.x + r.w * 0.5, r.y + 15.0 * s),
         Kind::ResizeRight => Point::new(r.right() + 2.0, r.y + r.h * 0.45),
+        Kind::ClickSeam => Point::new(r.right() + 6.0 * s, r.y + r.h * 0.45),
     }
 }
 
@@ -395,20 +404,31 @@ fn main() {
         .unwrap_or(FPS);
 
     let dark = |id, rect| Win { id, rect, body: [0.12, 0.12, 0.13], bar: [0.16, 0.16, 0.17], dark: true, minimized: false };
+    let merge_scene = std::env::var("COALESCE_SIM_SCENE").is_ok_and(|v| v == "merge");
+    let light = |id, rect| Win { id, rect, body: [1.0, 1.0, 1.0], bar: [0.90, 0.91, 0.93], dark: false, minimized: false };
     let desk = Desk {
+        cursor: std::cell::Cell::new(Point::new(900.0, 520.0)),
         scale,
         layers: RefCell::new(HashMap::new()),
         drawn: RefCell::new((0, 0, Vec::new())),
-        wins: RefCell::new(vec![
+        wins: RefCell::new(if merge_scene { vec![
+            dark(2, Rect::new(560.0, 420.0, 760.0, 460.0)),
+            light(1, Rect::new(0.0, 28.0 * s, W as f64, H as f64 - 28.0 * s)),
+        ] } else { vec![
             dark(2, Rect::new(1090.0, 170.0, 300.0, 250.0)),
             Win { id: 3, rect: Rect::new(1236.0, 734.0, 300.0, 240.0), body: [0.97, 0.95, 0.99], bar: [0.14, 0.14, 0.15], dark: false, minimized: false },
             Win { id: 1, rect: Rect::new(110.0, 110.0, 700.0, 560.0), body: [1.0, 1.0, 1.0], bar: [0.90, 0.91, 0.93], dark: false, minimized: false },
-        ]),
+        ] }),
     };
     let mut engine = Engine::new(EngineConfig::default());
     let none = Mods::default();
     let alt = Mods { detach: true, bypass: false };
-    let beats = [
+    let merging = [
+        Beat { start: 0.4, end: 3.2, id: 2, kind: Kind::Move, path: &[(0.35, -80.0, -389.0), (1.0, -74.0, -391.0)], mods: none },
+        Beat { start: 4.6, end: 5.4, id: 1, kind: Kind::ResizeRight, path: &[(1.0, 120.0, 0.0)], mods: none },
+        Beat { start: 6.4, end: 6.5, id: 1, kind: Kind::ClickSeam, path: &[(1.0, 0.0, 0.0)], mods: none },
+    ];
+    let snapping = [
         // Notes drifts toward the browser's right edge, hesitates while the
         // two edges swell, comes close enough to join, and is let go.
         Beat {
@@ -454,7 +474,7 @@ fn main() {
             mods: alt,
         },
     ];
-    let total = 19.8;
+    let (beats, total): (&[Beat], f64) = if merge_scene { (&merging, 8.2) } else { (&snapping, 19.8) };
 
     let bg = Canvas::background();
     let mut active: Option<(usize, Rect, Point)> = None;
@@ -475,8 +495,18 @@ fn main() {
             let rect = match b.kind {
                 Kind::Move => from.translate(dx, dy).round(),
                 Kind::ResizeRight => Rect::new(from.x, from.y, (from.w + dx).round(), from.h),
+                Kind::ClickSeam => from,
             };
             cursor = Point::new(grab.x + dx, grab.y + dy);
+            desk.cursor.set(cursor);
+            if b.kind == Kind::ClickSeam {
+                if t >= b.end {
+                    if let Some(seam) = engine.seams().first().copied() {
+                        cmds.extend(engine.break_seam(&seam, &desk, t));
+                    }
+                    active = None;
+                }
+            } else {
             desk.set(b.id, rect);
             if t >= b.end {
                 cmds.extend(engine.drag_end(rect, cursor, b.mods, &desk, t));
@@ -484,14 +514,17 @@ fn main() {
             } else {
                 cmds.extend(engine.drag_update(rect, b.mods, &desk, t));
             }
+            }
         } else if let Some(bi) = beats.iter().position(|b| t >= b.start && t < b.end) {
             let b = &beats[bi];
             let from = desk.rect(b.id);
             let grab = grab_point(b.kind, &from, s);
             cursor = grab;
-            desk.to_front(b.id);
-            cmds.extend(engine.window_focused(b.id, t));
-            engine.drag_start(b.id, from, t);
+            if b.kind != Kind::ClickSeam {
+                desk.to_front(b.id);
+                cmds.extend(engine.window_focused(b.id, t));
+                engine.drag_start(b.id, from, t);
+            }
             active = Some((bi, from, grab));
         } else if let Some(next) = beats.iter().find(|b| b.start > t) {
             // Ease the cursor toward where the next drag will begin.
@@ -548,8 +581,8 @@ fn main() {
         "frames: {frames}, glass drawn {renders} times (avg {avg:.2} ms, p95 {p95:.2} ms, worst {worst:.2} ms), moved without drawing {moves} times"
     );
     println!("groups at the end: {}, layers of glass showing: {}", engine.groups().len(), desk.layers.borrow().len());
-    for id in [1, 2, 3] {
-        println!("window {id}: {:?}", rects[&id]);
+    for (id, r) in &rects {
+        println!("window {id}: {r:?}");
     }
 }
 

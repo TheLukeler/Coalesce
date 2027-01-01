@@ -62,6 +62,23 @@ pub trait Desktop {
     fn work_area(&self, near: &Rect) -> Rect;
     /// Desktop units per design pixel on the screen nearest `near`.
     fn scale(&self, near: &Rect) -> f64;
+    /// Where the mouse is, if that is known.
+    fn cursor(&self) -> Option<Point> {
+        None
+    }
+    /// Could this window join another that is dropped on its title bar? Unlike
+    /// [`Desktop::can_manage`] this is also true of a maximized window.
+    fn can_merge(&self, id: WinId) -> bool {
+        self.can_manage(id)
+    }
+    /// Does the system maximize a window that is dragged to the top edge?
+    fn edge_maximizes(&self) -> bool {
+        true
+    }
+    /// Is this window in the system's own maximized state?
+    fn is_maximized(&self, _id: WinId) -> bool {
+        false
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -79,6 +96,8 @@ pub enum Command {
     SetFrame { id: WinId, rect: Rect, last: bool },
     Minimize(WinId),
     Restore(WinId),
+    /// Take a window out of the maximized state, straight to this frame.
+    Unmaximize { id: WinId, rect: Rect },
     /// Bring `ids` up to sit directly behind `leader`, without taking focus.
     Raise { ids: Vec<WinId>, leader: WinId },
     /// Show this picture of the glass on a layer, or take the layer away.
@@ -112,6 +131,12 @@ struct Drag {
     speed: f64,
     mode: DragMode,
     excluded: Vec<WinId>,
+    /// Windows with edges that cannot be snapped to, such as maximized ones.
+    unfit: Vec<WinId>,
+    /// A grouped window changed size between two updates of a move. Either it
+    /// crossed to a screen with another scale, or the system has just taken
+    /// it (to maximize or tile it); the next update tells which.
+    jumped: bool,
     /// Size to give the window back if it was pulled out of a group.
     restore: Option<(f64, f64)>,
     sticky: Option<(WinId, Side)>,
@@ -213,12 +238,42 @@ struct Approach {
     /// How narrow the liquid is drawn out: 1 up close, less when stretched.
     thin: f64,
     snapping: bool,
+    /// Set when this is a seam that has just been broken: where it ran, and
+    /// when it broke.
+    broken: Option<(Rect, f64)>,
     /// False once the drag is over or the target is out of reach; the liquid
     /// is then letting go and fading.
     live: bool,
 }
 
 impl Approach {
+    /// The drops a broken seam bursts into.
+    fn drops(&self, now: f64) -> Vec<Rect> {
+        let Some((seam, at)) = self.broken else { return Vec::new() };
+        let age = ((now - at) / BREAK_SECS).clamp(0.0, 1.0);
+        let axis = self.side.axis();
+        let cross = axis.cross();
+        let (len, mid) = (seam.extent(cross), seam.start(axis) + seam.extent(axis) / 2.0);
+        let n = ((len / (46.0 * self.scale)).round() as usize).clamp(4, 14);
+        (0..n)
+            .map(|i| {
+                // Scattered, but the same way every time.
+                let a = (i as f64 * 2.399).sin();
+                let b = (i as f64 * 5.17 + 1.3).sin();
+                let u = (i as f64 + 0.5 + 0.3 * a) / n as f64;
+                let out = ease_out(age);
+                let size = (8.0 + 3.5 * b) * self.scale * (1.0 - age).powf(0.7);
+                // Each strand lets go of one side and is drawn into the other.
+                let pull = if b < 0.0 { -1.0 } else { 1.0 } * 17.0 * age.powf(1.6);
+                let x = mid + (b * 5.0 * out + pull) * self.scale;
+                let y = seam.start(cross) + u * len + a * 20.0 * self.scale * out;
+                let (x, y) = if axis == crate::geom::Axis::H { (x, y) } else { (y, x) };
+                Rect::new(x - size / 2.0, y - size / 2.0, size, size)
+            })
+            .filter(|r| r.w > 1.5)
+            .collect()
+    }
+
     /// Where pull, spread, band growth and presence are heading.
     fn goals(&self) -> (f64, f64, f64, f64) {
         if !self.live {
@@ -231,6 +286,123 @@ impl Approach {
         let reach = 1.0 - (1.0 - n).powi(3);
         (0.985 * reach, (0.06 + 0.12 * n) * self.thin, 0.4 + 0.6 * n, 0.3 + 0.7 * n)
     }
+}
+
+/// How long the drops from a broken seam last.
+const BREAK_SECS: f64 = 0.55;
+
+/// A seam between two windows of a group, as something to take hold of:
+/// dragged it resizes both sides, clicked it breaks.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Seam {
+    pub gid: u32,
+    /// The window on its left or upper side, and which side of it this is.
+    pub id: WinId,
+    pub side: Side,
+    pub rect: Rect,
+}
+
+/// A seam in the user's hand, and how far it has been moved.
+struct SeamDrag {
+    gid: u32,
+    id: WinId,
+    side: Side,
+    applied: f64,
+}
+
+/// How long the window in hand must be held over a title bar before the glass
+/// pours and a drop would merge the two.
+const MERGE_HOLD: f64 = 0.45;
+/// Height of the strip along the top of a window that counts as its title
+/// bar, in design pixels.
+const TITLE_BAR: f64 = 40.0;
+/// The very top of that strip is left alone: that is where a window is
+/// dragged to maximize it.
+const TOP_EDGE: f64 = 4.0;
+
+/// The window in hand is being held over another window's title bar. Glass
+/// runs along the bar while it is held there, then pours down over the half
+/// of the space the window would take.
+struct Merge {
+    target: WinId,
+    target_rect: Rect,
+    /// Where the window in hand would land.
+    dest: Rect,
+    held: Rect,
+    /// Where along the bar the glass wells up.
+    at: f64,
+    /// How long it has been held there, 0..1.
+    hold: f64,
+    proposal: Option<Proposal>,
+    /// How far the glass has slid across to its half, and fallen to fill it.
+    slide: Spring,
+    fall: Spring,
+    grow: Spring,
+    presence: f64,
+    scale: f64,
+    live: bool,
+}
+
+impl Merge {
+    fn armed(&self) -> bool {
+        self.hold >= 1.0
+    }
+
+    /// The pieces of glass: the sheet itself, and the swollen drop it ends in
+    /// while it pours. The drop is as wide as the sheet, so together they are
+    /// one sheet with a round lower edge, which squares off as it fills.
+    fn panes(&self, radius: f64) -> Vec<(Rect, u16)> {
+        let s = self.scale;
+        let m = 6.0 * s;
+        let t = &self.target_rect;
+        // Spreading both ways along the bar from where the cursor is.
+        let k = ease_out(self.hold);
+        let (x0, x1) = (self.at + (t.x + m - self.at) * k, self.at + (t.right() - m - self.at) * k);
+        let (y0, y1) = (t.y + m, t.y + m + 28.0 * s);
+        let to = self.dest.inflate(-m);
+        let (a, b) = (self.slide.x, self.fall.x);
+        let mix = |p: f64, q: f64, u: f64| p + (q - p) * u;
+        let sheet = Rect::from_edges(
+            mix(x0, to.x, a),
+            mix(y0, to.y, a),
+            mix(x1, to.right(), a),
+            mix(y1, to.bottom(), b).max(y1),
+        );
+        // A ribbon with round ends along the bar, and nearly square in place.
+        let ends = mix(14.0 * s, radius, b.clamp(0.0, 1.0));
+        let bulge = (b * (1.0 - b)).max(0.0) * 4.0;
+        let drop = (bulge.powf(0.6) * sheet.w / 2.0).min(sheet.h / 2.0);
+        let mut out = Vec::new();
+        if drop > ends {
+            let body = Rect::from_edges(sheet.x, sheet.y, sheet.right(), sheet.bottom() - drop);
+            out.push((body, ends));
+            out.push((Rect::from_edges(sheet.x, sheet.bottom() - 2.0 * drop, sheet.right(), sheet.bottom()), drop));
+        } else {
+            out.push((sheet, ends));
+        }
+        out.into_iter().filter(|(r, _)| r.w > 1.0 && r.h > 1.0).map(|(r, c)| (r, c.round() as u16)).collect()
+    }
+}
+
+/// How far a window must be moved for its title bar to be within reach of
+/// the mouse on the screen `work`. Zero when it already is.
+fn out_of_reach(r: &Rect, work: &Rect, scale: f64) -> (f64, f64) {
+    let grab = (120.0 * scale).min(r.w * 0.5);
+    let dx = if r.right() < work.x + grab {
+        work.x + grab - r.right()
+    } else if r.x > work.right() - grab {
+        work.right() - grab - r.x
+    } else {
+        0.0
+    };
+    let dy = if r.y < work.y - 10.0 * scale {
+        work.y - r.y
+    } else if r.y > work.bottom() - 40.0 * scale {
+        work.bottom() - 40.0 * scale - r.y
+    } else {
+        0.0
+    };
+    (dx, dy)
 }
 
 /// A join that has been made but whose liquid is still spreading along it.
@@ -276,7 +448,12 @@ pub struct Engine {
     drag: Option<Drag>,
     anims: Vec<Anim>,
     approach: Option<Approach>,
+    merge: Option<Merge>,
     tether: Option<Tether>,
+    seam: Option<SeamDrag>,
+    /// Windows that have just left a group, to be brought back if that has
+    /// left them somewhere the mouse cannot reach.
+    rescue: Vec<WinId>,
     frames: HashMap<u32, FrameFx>,
     loose_sent: Option<(GlowScene, Vec<WinId>)>,
     /// The frame each grouped window had before it joined.
@@ -290,6 +467,8 @@ pub struct Engine {
     settled: HashMap<WinId, Rect>,
     focus_group: Option<u32>,
     now: f64,
+    /// When the hold over a title bar was last counted.
+    ticked: f64,
 }
 
 fn ease_out(t: f64) -> f64 {
@@ -306,7 +485,10 @@ impl Engine {
             drag: None,
             anims: Vec::new(),
             approach: None,
+            merge: None,
             tether: None,
+            seam: None,
+            rescue: Vec::new(),
             frames: HashMap::new(),
             loose_sent: None,
             floating: HashMap::new(),
@@ -316,6 +498,7 @@ impl Engine {
             settled: HashMap::new(),
             focus_group: None,
             now: 0.0,
+            ticked: 0.0,
         }
     }
 
@@ -364,6 +547,8 @@ impl Engine {
         !self.anims.is_empty()
             || self.verify_at.is_some()
             || self.approach.is_some()
+            || self.merge.is_some()
+            || !self.rescue.is_empty()
             || self.tether.is_some()
             || (self.cfg.glow && self.frames.keys().any(|gid| self.frame_moving(*gid)))
     }
@@ -403,27 +588,48 @@ impl Engine {
         // Liquid that is letting go stays round the window it was on, even if
         // that window is now on its way somewhere (back to its old size after
         // being torn out of a group and dropped).
-        let riding = self.approach.as_ref().filter(|ap| !ap.live).and_then(|ap| {
-            self.anims.iter().find(|a| a.id == ap.held_id).map(|a| {
+        let on_its_way = |id: WinId| {
+            self.anims.iter().find(|a| a.id == id).map(|a| {
                 let t = ((now - a.start) / a.dur).clamp(0.0, 1.0);
                 Rect::lerp(&a.from, &a.to, ease_out(t))
             })
-        });
+        };
+        let riding = self.approach.as_ref().filter(|ap| !ap.live).map(|ap| (on_its_way(ap.held_id), on_its_way(ap.target)));
         if let Some(ap) = self.approach.as_mut() {
-            if let Some(rect) = riding {
-                ap.held = rect;
+            if let Some((held, target)) = riding {
+                ap.held = held.unwrap_or(ap.held);
+                ap.target_rect = target.unwrap_or(ap.target_rect);
             }
             let (pull, spread, grow, presence) = ap.goals();
             ap.bond.pull.step(pull, 15.0, 0.55, dt);
             ap.bond.spread.step(spread, 11.0, 0.85, dt);
             ap.grow.step(grow, 18.0, 0.7, dt);
-            let rate = if presence > ap.presence { 16.0 } else { 8.0 };
+            let rate = match ap.broken {
+                // A broken seam stays long enough for the break to be seen.
+                Some((_, at)) if now - at < BREAK_SECS * 0.85 => 0.0,
+                _ if presence > ap.presence => 16.0,
+                _ => 8.0,
+            };
             ap.presence += (presence - ap.presence) * (1.0 - (-dt * rate).exp());
             if (ap.presence - presence).abs() < 0.004 {
                 ap.presence = presence;
             }
             if !ap.live && ap.presence <= 0.0 {
                 self.approach = None;
+            }
+        }
+        if let Some(m) = self.merge.as_mut() {
+            let pour = if m.live && m.armed() { 1.0 } else if m.live { 0.0 } else { m.slide.x };
+            m.slide.step(pour, 15.0, 0.75, dt);
+            m.fall.step(if m.live { pour } else { m.fall.x }, 9.5, 0.68, dt);
+            m.grow.step(if m.live { 1.0 } else { m.grow.x }, 18.0, 0.6, dt);
+            let goal = if m.live { 1.0 } else { 0.0 };
+            m.presence += (goal - m.presence) * (1.0 - (-dt * 13.0).exp());
+            if (m.presence - goal).abs() < 0.004 {
+                m.presence = goal;
+            }
+            if !m.live && m.presence <= 0.0 {
+                self.merge = None;
             }
         }
         if let Some(t) = self.tether.as_mut() {
@@ -501,6 +707,8 @@ impl Engine {
             speed: 0.0,
             mode: DragMode::Pending,
             excluded: Vec::new(),
+            unfit: Vec::new(),
+            jumped: false,
             restore: None,
             sticky: None,
             proposal: None,
@@ -528,7 +736,24 @@ impl Engine {
             drag.speed += (inst - drag.speed) * (1.0 - (-dt * 20.0).exp());
             drag.last_time = now;
         }
+        let resized = (rect.w - drag.rect.w).abs() > 2.0 || (rect.h - drag.rect.h).abs() > 2.0;
         drag.rect = rect;
+        // A grouped window that changes size has perhaps been maximized, sent
+        // full screen or tiled by the system. The group must not follow it
+        // there: that would throw the other windows off the screen.
+        if resized && self.group_of(id).is_some() {
+            if !desk.can_manage(id) {
+                return self.window_gone(id, now);
+            }
+            if let Some(d) = self.drag.as_mut() {
+                if matches!(d.mode, DragMode::GroupMove(_)) && !d.jumped {
+                    d.jumped = true;
+                    return out;
+                }
+            }
+        }
+        let Some(drag) = self.drag.as_mut() else { return out };
+        drag.jumped = false;
 
         if drag.mode == DragMode::Pending {
             let s = drag.start;
@@ -605,6 +830,10 @@ impl Engine {
             if d.mode == DragMode::Free && claimed {
                 mods.bypass = true;
             }
+            if matches!(d.mode, DragMode::GroupMove(_)) && (claimed || d.jumped) {
+                let id = d.id;
+                return self.window_gone(id, now);
+            }
         }
         // One last update so the decision uses the final position.
         let mut out = self.drag_update(rect, mods, desk, now);
@@ -647,6 +876,7 @@ impl Engine {
             DragMode::GroupMove(gid) => {
                 self.follow_move(gid, drag.id, rect, true, &mut out);
                 self.touch(gid);
+                self.keep_in_reach(gid, desk, &mut out);
             }
             DragMode::GroupResize(gid) => {
                 if let Some(i) = self.group_index(gid) {
@@ -789,6 +1019,7 @@ impl Engine {
                     nearness: 0.0,
                     thin: 0.3,
                     snapping: false,
+                    broken: None,
                     live: false,
                 });
             }
@@ -819,6 +1050,7 @@ impl Engine {
         let Some(i) = self.group_index(gid) else { return };
         let before: HashMap<WinId, Rect> = self.groups[i].layout().into_iter().collect();
         self.anims.retain(|a| a.id != id);
+        self.rescue.extend(before.keys().copied());
         match self.groups[i].remove(id) {
             Removal::NotFound => {}
             Removal::Dissolved(last) => {
@@ -855,11 +1087,198 @@ impl Engine {
         }
     }
 
+    /// A group was just put down. If that leaves any of its windows where the
+    /// mouse could not get hold of it, slide the whole group back until it can.
+    fn keep_in_reach(&mut self, gid: u32, desk: &dyn Desktop, out: &mut Vec<Command>) {
+        let Some(i) = self.group_index(gid) else { return };
+        let before = self.groups[i].layout();
+        let need = |g: &Group| {
+            g.layout().into_iter().find_map(|(_, r)| {
+                let n = out_of_reach(&r, &desk.work_area(&r), desk.scale(&r));
+                (n != (0.0, 0.0)).then_some(n)
+            })
+        };
+        for _ in 0..=before.len() {
+            match need(&self.groups[i]) {
+                Some((dx, dy)) => self.groups[i].translate(dx, dy),
+                None => break,
+            }
+        }
+        if need(&self.groups[i]).is_some() {
+            let work = desk.work_area(&self.groups[i].rect);
+            self.groups[i].fit_into(&work);
+        }
+        let after = self.groups[i].layout();
+        if after != before {
+            for ((m, from), (_, to)) in before.into_iter().zip(after) {
+                self.move_window(m, from, to, out);
+            }
+            self.touch(gid);
+        }
+    }
+
+    /// Bring back any of these windows that the mouse cannot reach. Returns
+    /// how many there were.
+    fn bring_back(&mut self, ids: &[WinId], desk: &dyn Desktop, out: &mut Vec<Command>) -> usize {
+        let mut moved = 0;
+        for w in desk.windows() {
+            if !ids.contains(&w.id) || self.group_of(w.id).is_some() {
+                continue;
+            }
+            let work = desk.work_area(&w.rect);
+            if out_of_reach(&w.rect, &work, desk.scale(&w.rect)) == (0.0, 0.0) || !desk.can_manage(w.id) {
+                continue;
+            }
+            let fits = Rect::new(w.rect.x, w.rect.y, w.rect.w.min(work.w), w.rect.h.min(work.h));
+            self.move_window(w.id, w.rect, fits.clamp_into(&work).round(), out);
+            moved += 1;
+        }
+        moved
+    }
+
+    /// From the menu: bring back every window that is out of the mouse's
+    /// reach, whoever put it there.
+    pub fn bring_back_all(&mut self, desk: &dyn Desktop, now: f64) -> (usize, Vec<Command>) {
+        self.advance(now);
+        let mut out = Vec::new();
+        let gids: Vec<u32> = self.groups.iter().filter(|g| !g.minimized).map(|g| g.id).collect();
+        for gid in gids {
+            self.keep_in_reach(gid, desk, &mut out);
+        }
+        let ids: Vec<WinId> = desk.windows().into_iter().map(|w| w.id).collect();
+        let n = self.bring_back(&ids, desk, &mut out);
+        self.push_glass(&mut out);
+        (n, out)
+    }
+
+    /// Is the window in hand being held over another window's title bar? If
+    /// so, count how long, and once it has been long enough offer to merge.
+    /// Returns true while that is what is going on.
+    fn update_merge(&mut self, rect: Rect, mods: Mods, desk: &dyn Desktop) -> bool {
+        let Some(drag) = self.drag.as_ref() else { return false };
+        let (id, speed, quiet) = (drag.id, drag.speed, drag.quiet_until);
+        let scale = desk.scale(&rect);
+        let over = desk.cursor().filter(|_| !mods.bypass && self.cfg.enabled && self.now >= quiet).and_then(|c| {
+            let w = desk.windows().into_iter().find(|w| w.id != id && w.rect.contains(c))?;
+            let held = self.merge.as_ref().is_some_and(|m| m.live && m.target == w.id && m.armed());
+            // Once the glass has poured, a little straying is forgiven.
+            let reach = TITLE_BAR * scale * if held { 1.8 } else { 1.0 };
+            let top = w.rect.y.max(desk.work_area(&w.rect).y);
+            let edge = if desk.edge_maximizes() { TOP_EDGE * scale } else { 0.0 };
+            let ok = c.y >= top + edge
+                && c.y <= top + reach
+                && !drag.excluded.contains(&w.id)
+                && !self.anims.iter().any(|a| a.id == w.id)
+                && desk.can_merge(w.id);
+            ok.then_some((w, c))
+        });
+        let Some((w, c)) = over else {
+            self.end_merge(Some(rect));
+            return false;
+        };
+        let dt = self.now - self.merge.as_ref().filter(|m| m.live && m.target == w.id).map_or(self.now, |_| self.ticked);
+        self.ticked = self.now;
+        if self.merge.as_ref().is_none_or(|m| !m.live || m.target != w.id) {
+            let size = drag.restore.unwrap_or((rect.w, rect.h));
+            let work = desk.work_area(&w.rect);
+            let group = self.merge_layout(w.id, &w.rect, id, size, &work, scale);
+            let Some(dest) = group.as_ref().and_then(|g| g.rect_of(id)) else { return false };
+            self.merge = Some(Merge {
+                target: w.id,
+                target_rect: w.rect.intersect(&work).unwrap_or(w.rect),
+                dest,
+                held: rect,
+                at: c.x,
+                hold: 0.0,
+                proposal: group.map(|group| Proposal {
+                    target: w.id,
+                    side: Side::Right,
+                    action: crate::snap::Action::NewGroup,
+                    group,
+                    dest,
+                }),
+                slide: Spring::at(0.0),
+                fall: Spring::at(0.0),
+                grow: Spring::at(0.3),
+                presence: 0.0,
+                scale,
+                live: true,
+            });
+        }
+        let Some(m) = self.merge.as_mut() else { return false };
+        m.held = rect;
+        if !m.armed() {
+            m.at = c.x;
+            // Sweeping past on the way to somewhere else does not count.
+            if speed < 500.0 * scale {
+                m.hold = (m.hold + dt.clamp(0.0, 0.1) / MERGE_HOLD).min(1.0);
+            } else {
+                m.hold = (m.hold - dt.clamp(0.0, 0.1) * 3.0).max(0.0);
+            }
+        }
+        true
+    }
+
+    /// How the two would share the space: the window in hand always goes on
+    /// the right. A window that fills the screen gives up half of it; a
+    /// smaller one keeps its size and the other is put beside it.
+    fn merge_layout(
+        &self,
+        target: WinId,
+        target_rect: &Rect,
+        id: WinId,
+        size: (f64, f64),
+        work: &Rect,
+        scale: f64,
+    ) -> Option<Group> {
+        let gap = (self.cfg.gap * scale).round();
+        if let Some(g) = self.groups.iter().find(|g| g.contains(target)) {
+            let mut g = g.clone();
+            g.insert_split(target, Side::Right, id).then_some(())?;
+            g.enforce_mins();
+            g.fit_into(work);
+            return Some(g);
+        }
+        let fills = target_rect.w >= 0.9 * work.w && target_rect.h >= 0.9 * work.h;
+        let mut g = if fills {
+            // Room for the group's frame all round.
+            let m = (gap / 2.0).round();
+            let area = work.inflate(-m);
+            let half = ((area.w - gap) / 2.0).floor();
+            let left = Rect::new(area.x, area.y, area.w - gap - half, area.h);
+            Group::pair(self.next_group, target, left, id, half, Side::Right, gap)
+        } else {
+            let main = size.0.min(work.w * 0.66).max(1.0);
+            Group::pair(self.next_group, target, *target_rect, id, main, Side::Right, gap)
+        };
+        g.enforce_mins();
+        g.fit_into(work);
+        Some(g)
+    }
+
+    fn end_merge(&mut self, held: Option<Rect>) {
+        if let Some(m) = self.merge.as_mut() {
+            m.live = false;
+            m.proposal = None;
+            if let Some(r) = held {
+                m.held = r;
+            }
+        }
+    }
+
     fn update_free(&mut self, rect: Rect, mods: Mods, desk: &dyn Desktop, out: &mut Vec<Command>) {
         let _ = out;
         let scale = desk.scale(&rect);
         let p = self.params(scale);
+        let merging = self.update_merge(rect, mods, desk);
         let Some(drag) = self.drag.as_mut() else { return };
+        if let Some(pr) = self.merge.as_ref().filter(|m| merging && m.armed()).and_then(|m| m.proposal.clone()) {
+            // Held on the title bar long enough: that is what a drop does now.
+            drag.proposal = Some(pr);
+            drag.sticky = None;
+            self.release(Some(rect));
+            return;
+        }
         if mods.bypass || !self.cfg.enabled || self.now < drag.quiet_until {
             drag.proposal = None;
             drag.sticky = None;
@@ -872,12 +1291,12 @@ impl Engine {
         let mut windows: Vec<WindowInfo> = desk
             .windows()
             .into_iter()
-            .filter(|w| w.id != id && !drag.excluded.contains(&w.id) && !self.anims.iter().any(|a| a.id == w.id))
+            .filter(|w| w.id != id && !drag.excluded.contains(&w.id) && !drag.unfit.contains(&w.id) && !self.anims.iter().any(|a| a.id == w.id))
             .collect();
         let cand = loop {
             match find_candidate(&rect, &windows, &self.groups, &p, drag.sticky, p.glow_range) {
                 Some(c) if !desk.can_manage(c.target) => {
-                    drag.excluded.push(c.target);
+                    drag.unfit.push(c.target);
                     windows.retain(|w| w.id != c.target);
                 }
                 other => break other,
@@ -941,6 +1360,7 @@ impl Engine {
                 nearness,
                 thin,
                 snapping,
+                broken: None,
                 live: true,
             });
         } else if let Some(ap) = self.approach.as_mut() {
@@ -953,6 +1373,7 @@ impl Engine {
             ap.nearness = nearness;
             ap.thin = thin;
             ap.snapping = snapping;
+            ap.broken = None;
             ap.live = true;
         }
     }
@@ -973,6 +1394,7 @@ impl Engine {
     /// The drag is over without a join.
     fn let_go(&mut self) {
         self.release(None);
+        self.end_merge(None);
     }
 
     /// The window was dropped on a snap: make the group real.
@@ -988,7 +1410,7 @@ impl Engine {
         let actual: HashMap<WinId, Rect> = desk.windows().into_iter().map(|w| (w.id, w.rect)).collect();
         let (w, h) = restore.unwrap_or((rect.w, rect.h));
         self.floating.entry(id).or_insert(Rect::new(rect.x, rect.y, w, h));
-        if let Some(r) = actual.get(&p.target) {
+        if let Some(r) = actual.get(&p.target).filter(|_| !desk.is_maximized(p.target)) {
             self.floating.entry(p.target).or_insert(*r);
         }
 
@@ -1008,7 +1430,11 @@ impl Engine {
             if m != id {
                 others.push(m);
             }
-            if m == id || !from.approx_eq(&to, 0.5) {
+            if desk.is_maximized(m) {
+                self.anims.retain(|a| a.id != m);
+                out.push(Command::Unmaximize { id: m, rect: to });
+                out.push(Command::SetFrame { id: m, rect: to, last: true });
+            } else if m == id || !from.approx_eq(&to, 0.5) {
                 self.move_window(m, from, to, out);
             }
         }
@@ -1021,6 +1447,8 @@ impl Engine {
         // The liquid that was reaching across becomes part of the group's
         // frame, where it goes on spreading along the new seam.
         let ap = self.approach.take();
+        let poured = self.merge.as_ref().filter(|m| m.live).map(|m| m.presence);
+        self.end_merge(None);
         let born = !self.frames.contains_key(&gid);
         let fx = self.frames.entry(gid).or_insert_with(|| FrameFx::new(scale));
         fx.scale = scale;
@@ -1032,7 +1460,12 @@ impl Engine {
                 }
                 ap.bond
             }
-            None => Bond { pull: Spring::at(PULL_JOINED), spread: Spring::at(0.5) },
+            None => {
+                if let (true, Some(a)) = (born, poured) {
+                    fx.alpha = a * 0.5;
+                }
+                Bond { pull: Spring::at(1.4), spread: Spring::at(0.1) }
+            }
         };
         fx.seals.retain(|s| !(s.a == p.target && s.b == id));
         fx.seals.push(Seal { a: p.target, b: id, side: p.side, bond });
@@ -1144,6 +1577,7 @@ impl Engine {
         let dragged = self.dragging_group(gid).map(|d| d.id);
         let mut still = !self.frame_moving(gid)
             && dragged.is_none()
+            && self.seam.as_ref().is_none_or(|s| s.gid != gid)
             && !members.iter().any(|m| self.anims.iter().any(|a| a.id == *m));
         // A window reaching for this group is drawn in the group's own frame,
         // so the two flow into each other.
@@ -1162,6 +1596,9 @@ impl Engine {
             if let Some(rect) = ap.ghost {
                 shapes.push(Shape { rect, kind: ShapeKind::Ghost, strength: fine(ap.presence), band: 0.0 });
             }
+            for rect in ap.drops(self.now) {
+                shapes.push(Shape { rect, kind: ShapeKind::Pane(u16::MAX), strength: fine(ap.presence), band: 0.0 });
+            }
         }
         let scene = GlowScene {
             shapes,
@@ -1177,8 +1614,41 @@ impl Engine {
         Some((scene, above))
     }
 
+    /// The picture of glass running along a title bar and pouring over half of
+    /// the window under it.
+    fn merge_scene(&self, m: &Merge) -> Option<(GlowScene, Vec<WinId>)> {
+        let mut shapes: Vec<Shape> = m
+            .panes(self.cfg.corner_radius * m.scale)
+            .into_iter()
+            .map(|(r, round)| {
+                let rect = Rect::new(fine(r.x), fine(r.y), fine(r.w), fine(r.h));
+                Shape { rect, kind: ShapeKind::Pane(round), strength: 1.0, band: 0.0 }
+            })
+            .collect();
+        if m.live {
+            let band = fine(self.band(m.scale) * m.grow.x.clamp(0.0, 1.6));
+            shapes.push(Shape { rect: m.held, kind: ShapeKind::Held, strength: 1.0, band });
+        }
+        if shapes.is_empty() {
+            return None;
+        }
+        let scene = GlowScene {
+            shapes,
+            links: Vec::new(),
+            intensity: fine(m.presence),
+            radius: self.cfg.corner_radius * m.scale,
+            scale: m.scale,
+            still: false,
+        };
+        Some((scene, vec![m.target]))
+    }
+
     /// The picture of a window reaching for a loose window.
     fn loose_scene(&self) -> Option<(GlowScene, Vec<WinId>)> {
+        let reaching = self.approach.as_ref().filter(|a| a.group.is_none()).map_or(0.0, |a| a.presence);
+        if let Some(m) = self.merge.as_ref().filter(|m| m.presence >= 0.004 && m.presence >= reaching) {
+            return self.merge_scene(m);
+        }
         let ap = self.approach.as_ref().filter(|a| a.group.is_none() && a.presence >= 0.004)?;
         let band = fine(self.band(ap.scale) * ap.grow.x.clamp(0.0, 1.6));
         let mut shapes = vec![
@@ -1187,6 +1657,9 @@ impl Engine {
         ];
         if let Some(rect) = ap.ghost {
             shapes.push(Shape { rect, kind: ShapeKind::Ghost, strength: fine(ap.presence), band: 0.0 });
+        }
+        for rect in ap.drops(self.now) {
+            shapes.push(Shape { rect, kind: ShapeKind::Pane(u16::MAX), strength: fine(ap.presence), band: 0.0 });
         }
         let scene = GlowScene {
             shapes,
@@ -1269,6 +1742,10 @@ impl Engine {
             self.drag = None;
             self.approach = None;
             self.tether = None;
+            self.end_merge(None);
+        }
+        if self.merge.as_ref().is_some_and(|m| m.target == id) {
+            self.merge = None;
         }
         if self.approach.as_ref().is_some_and(|a| a.target == id) {
             self.approach = None;
@@ -1349,8 +1826,149 @@ impl Engine {
         out
     }
 
+    // ------------------------------------------------------------------
+    // Seams
+    // ------------------------------------------------------------------
+
+    /// The seams that can be taken hold of right now.
+    pub fn seams(&self) -> Vec<Seam> {
+        if self.drag.is_some() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for g in self.groups.iter().filter(|g| !g.minimized) {
+            if g.members().iter().any(|m| self.anims.iter().any(|a| a.id == *m)) {
+                continue;
+            }
+            out.extend(g.seams().into_iter().map(|(id, side, rect)| Seam { gid: g.id, id, side, rect }));
+        }
+        out
+    }
+
+    /// Take hold of a seam to drag it.
+    pub fn seam_start(&mut self, seam: &Seam, now: f64) {
+        self.advance(now);
+        self.seam = Some(SeamDrag { gid: seam.gid, id: seam.id, side: seam.side, applied: 0.0 });
+    }
+
+    /// The seam in hand has been dragged this far from where it was.
+    pub fn seam_to(&mut self, by: f64, now: f64) -> Vec<Command> {
+        self.advance(now);
+        let mut out = Vec::new();
+        let Some((gid, id, side, step)) = self.seam.as_ref().map(|s| (s.gid, s.id, s.side, by - s.applied)) else {
+            return out;
+        };
+        let Some(i) = self.group_index(gid) else {
+            self.seam = None;
+            return out;
+        };
+        let before = self.groups[i].layout();
+        let moved = self.groups[i].resize_edge(id, side, step);
+        if let Some(s) = self.seam.as_mut() {
+            s.applied += moved;
+        }
+        for ((m, new), (_, old)) in self.groups[i].layout().into_iter().zip(before) {
+            if new != old {
+                out.push(Command::SetFrame { id: m, rect: new, last: false });
+            }
+        }
+        self.push_glass(&mut out);
+        out
+    }
+
+    pub fn seam_end(&mut self, now: f64) -> Vec<Command> {
+        self.advance(now);
+        let mut out = Vec::new();
+        let Some(s) = self.seam.take() else { return out };
+        if let Some(i) = self.group_index(s.gid) {
+            for (m, r) in self.groups[i].layout() {
+                out.push(Command::SetFrame { id: m, rect: r, last: true });
+            }
+            self.touch(s.gid);
+        }
+        self.push_glass(&mut out);
+        out
+    }
+
+    /// A seam was clicked: break the group there. The windows step back from
+    /// the break and otherwise stay where they are. Whatever is still joined
+    /// elsewhere, and still fills a rectangle, stays a group.
+    pub fn break_seam(&mut self, seam: &Seam, desk: &dyn Desktop, now: f64) -> Vec<Command> {
+        self.advance(now);
+        let mut out = Vec::new();
+        self.seam = None;
+        let Some(i) = self.group_index(seam.gid) else { return out };
+        let scale = desk.scale(&seam.rect);
+        let other = self.groups[i]
+            .neighbours(seam.id)
+            .into_iter()
+            .filter(|n| n.1 == seam.side.opposite())
+            .max_by(|a, b| a.2.total_cmp(&b.2))
+            .map(|n| n.0);
+        let (Some(other), Some(pieces)) = (other, self.groups[i].sever(seam.id, seam.side, 12.0 * scale)) else {
+            return out;
+        };
+        let before: HashMap<WinId, Rect> = self.groups[i].layout().into_iter().collect();
+        let old = self.groups.remove(i);
+        self.last_cmd.remove(&old.id);
+        self.retries.remove(&old.id);
+        if self.focus_group == Some(old.id) {
+            self.focus_group = None;
+        }
+        for (root, rect) in pieces {
+            let piece = Group { id: self.next_group, root, rect, gap: old.gap, minimized: false };
+            for (m, to) in piece.layout() {
+                self.settled.remove(&m);
+                let from = before.get(&m).copied().unwrap_or(to);
+                if from != to {
+                    self.move_window(m, from, to, &mut out);
+                }
+            }
+            if piece.len() > 1 {
+                let gid = piece.id;
+                self.next_group += 1;
+                self.groups.push(piece);
+                let mut fx = FrameFx::new(scale);
+                fx.alpha = 1.0;
+                fx.grow.v = -4.0;
+                self.frames.insert(gid, fx);
+                self.touch(gid);
+            } else {
+                let ids = piece.members();
+                self.floating.retain(|id, _| !ids.contains(id));
+                self.rescue.extend(ids);
+            }
+        }
+        // The liquid along the seam lets go: it draws out thin as the two
+        // sides part, snaps, and bursts into drops.
+        let at = |id: WinId| before.get(&id).copied().unwrap_or(seam.rect);
+        self.merge = None;
+        self.approach = Some(Approach {
+            target: seam.id,
+            side: seam.side,
+            group: self.groups.iter().find(|g| g.contains(seam.id)).map(|g| g.id),
+            bond: Bond::joined(),
+            grow: Spring { x: 1.0, v: 5.0 },
+            presence: 1.0,
+            held_id: other,
+            held: at(other),
+            target_rect: at(seam.id),
+            ghost: None,
+            calm: 1.0,
+            scale,
+            nearness: 0.0,
+            thin: 0.3,
+            snapping: false,
+            broken: Some((seam.rect, now)),
+            live: false,
+        });
+        self.push_glass(&mut out);
+        out
+    }
+
     pub fn ungroup_all(&mut self, now: f64) -> Vec<Command> {
         self.advance(now);
+        self.rescue.extend(self.groups.iter().flat_map(|g| g.members()));
         self.groups.clear();
         self.floating.clear();
         self.settled.clear();
@@ -1387,10 +2005,14 @@ impl Engine {
             }
         }
         if let Some(at) = self.verify_at {
-            if now >= at && self.anims.is_empty() && self.drag.is_none() {
+            if now >= at && self.anims.is_empty() && self.drag.is_none() && self.seam.is_none() {
                 self.verify_at = None;
                 self.check(desk, &mut out);
             }
+        }
+        if !self.rescue.is_empty() && self.anims.is_empty() && self.drag.is_none() {
+            let ids = std::mem::take(&mut self.rescue);
+            self.bring_back(&ids, desk, &mut out);
         }
         self.push_glass(&mut out);
         out
@@ -1401,7 +2023,7 @@ impl Engine {
     pub fn validate(&mut self, desk: &dyn Desktop, now: f64) -> Vec<Command> {
         self.advance(now);
         let mut out = Vec::new();
-        if self.drag.is_none() && self.anims.is_empty() && self.verify_at.is_none() {
+        if self.drag.is_none() && self.seam.is_none() && self.anims.is_empty() && self.verify_at.is_none() {
             self.check(desk, &mut out);
         }
         self.push_glass(&mut out);
@@ -1438,13 +2060,44 @@ impl Engine {
                 detach.extend(off.iter().map(|(m, _, _)| (gid, *m)));
                 continue;
             }
+            // Maximized, sent full screen or otherwise taken over by the
+            // system a moment after we placed it: it is no longer ours.
+            let taken: Vec<WinId> = off.iter().map(|o| o.0).filter(|m| !desk.can_manage(*m)).collect();
+            if !taken.is_empty() {
+                detach.extend(taken.into_iter().map(|m| (gid, m)));
+                recheck = true;
+                continue;
+            }
+            let work = desk.work_area(&self.groups[gi].rect);
+            let mut too_big = Vec::new();
             for (m, want, have) in &off {
-                // A window that stayed bigger than asked has a minimum size.
+                // A window that went where it was told but stayed bigger than
+                // asked has a minimum size. One that is somewhere else as
+                // well was resized by somebody, which says nothing about it.
+                if (have.x - want.x).abs() > 8.0 || (have.y - want.y).abs() > 8.0 {
+                    continue;
+                }
                 let min_w = if have.w > want.w + tol { have.w } else { 0.0 };
                 let min_h = if have.h > want.h + tol { have.h } else { 0.0 };
-                if (min_w > 0.0 || min_h > 0.0) && self.groups[gi].set_min(*m, min_w, min_h) {
-                    learned = true;
+                if min_w <= 0.0 && min_h <= 0.0 {
+                    continue;
                 }
+                // Never make room for it by pushing the others off the screen.
+                let mut wider = self.groups[gi].clone();
+                if wider.set_min(*m, min_w, min_h) {
+                    wider.enforce_mins();
+                    if wider.rect.w > work.w + 1.0 || wider.rect.h > work.h + 1.0 {
+                        too_big.push((gid, *m));
+                    } else {
+                        self.groups[gi].set_min(*m, min_w, min_h);
+                        learned = true;
+                    }
+                }
+            }
+            if !too_big.is_empty() {
+                detach.extend(too_big);
+                recheck = true;
+                continue;
             }
             let tries = self.retries.entry(gid).or_insert(0);
             if *tries >= 2 && !learned {
@@ -1463,7 +2116,6 @@ impl Engine {
             }
             *tries += 1;
             if learned {
-                let work = desk.work_area(&self.groups[gi].rect);
                 self.groups[gi].enforce_mins();
                 self.groups[gi].fit_into(&work);
             }
@@ -1498,6 +2150,8 @@ pub(crate) mod tests {
         pub grid: HashMap<WinId, f64>,
         pub work: Rect,
         pub locked: Vec<WinId>,
+        pub maximized: RefCell<Vec<WinId>>,
+        pub mouse: RefCell<Option<Point>>,
     }
 
     impl FakeDesk {
@@ -1508,6 +2162,8 @@ pub(crate) mod tests {
                 grid: HashMap::new(),
                 work: Rect::new(0.0, 0.0, 2560.0, 1400.0),
                 locked: Vec::new(),
+                maximized: RefCell::new(Vec::new()),
+                mouse: RefCell::new(None),
             }
         }
 
@@ -1532,7 +2188,14 @@ pub(crate) mod tests {
 
         pub fn apply(&self, cmds: &[Command]) {
             for c in cmds {
+                if let Command::Unmaximize { id, rect } = c {
+                    self.maximized.borrow_mut().retain(|m| m != id);
+                    self.set(*id, *rect);
+                }
                 if let Command::SetFrame { id, rect, .. } = c {
+                    if self.maximized.borrow().contains(id) {
+                        continue;
+                    }
                     let mut r = *rect;
                     if let Some(&(mw, mh)) = self.mins.get(id) {
                         r.w = r.w.max(mw);
@@ -1553,7 +2216,16 @@ pub(crate) mod tests {
             self.wins.borrow().clone()
         }
         fn can_manage(&self, id: WinId) -> bool {
+            !self.locked.contains(&id) && !self.is_maximized(id)
+        }
+        fn can_merge(&self, id: WinId) -> bool {
             !self.locked.contains(&id)
+        }
+        fn is_maximized(&self, id: WinId) -> bool {
+            self.maximized.borrow().contains(&id)
+        }
+        fn cursor(&self) -> Option<Point> {
+            *self.mouse.borrow()
         }
         fn work_area(&self, _near: &Rect) -> Rect {
             self.work
@@ -1813,6 +2485,315 @@ pub(crate) mod tests {
         assert_eq!(e.groups()[0].len(), 2);
         assert_eq!(desk.rect(2), Rect::new(908.0, 100.0, 300.0, 600.0));
         assert_eq!(desk.rect(3), Rect::new(0.0, 0.0, 1280.0, 1400.0));
+    }
+
+    /// Two windows, 2 merged onto the right of 1, a moment ago.
+    fn just_merged(animate: bool) -> (Engine, FakeDesk, f64) {
+        let mut e = Engine::new(EngineConfig { animate, ..animated() });
+        let desk = FakeDesk::new(&[(1, A), (2, B)]);
+        let mut t = 0.0;
+        desk.to_front(2);
+        e.drag_start(2, B, t);
+        let near = Rect::new(915.0, 150.0, 300.0, 250.0);
+        for _ in 0..5 {
+            t += 0.016;
+            desk.set(2, near);
+            let c = e.drag_update(near, Mods::default(), &desk, t);
+            desk.apply(&c);
+        }
+        let c = e.drag_end(near, Point::new(960.0, 160.0), Mods::default(), &desk, t);
+        desk.apply(&c);
+        assert_eq!(e.groups().len(), 1);
+        (e, desk, t)
+    }
+
+    fn assert_in_reach(desk: &FakeDesk, id: WinId) {
+        let r = desk.rect(id);
+        assert_eq!(out_of_reach(&r, &desk.work, 1.0), (0.0, 0.0), "window {id} is lost at {r:?}");
+    }
+
+    #[test]
+    fn going_full_screen_right_after_a_merge_never_loses_the_partner() {
+        let full = Rect::new(0.0, 0.0, 2560.0, 1400.0);
+        for animate in [false, true] {
+            for known in [true, false] {
+                for (big, other) in [(1, 2), (2, 1)] {
+                    for delay in [0.0, 0.1, 0.25, 0.4, 1.0, 1.4, 3.0] {
+                        let (mut e, desk, mut t) = just_merged(animate);
+                        let until = t + delay;
+                        while t < until {
+                            t += 0.016;
+                            let c = e.tick(&desk, t);
+                            desk.apply(&c);
+                        }
+                        // `known`: the system says so. Otherwise it is just
+                        // suddenly the size of the screen and will not budge.
+                        desk.set(big, full);
+                        let mut desk = desk;
+                        if known {
+                            desk.maximized.borrow_mut().push(big);
+                        } else {
+                            desk.mins.insert(big, (2560.0, 1400.0));
+                        }
+                        for i in 0..300 {
+                            t += 0.016;
+                            let c = e.tick(&desk, t);
+                            desk.apply(&c);
+                            if i % 30 == 0 {
+                                let c = e.validate(&desk, t);
+                                desk.apply(&c);
+                            }
+                            assert_in_reach(&desk, other);
+                        }
+                        assert!(e.groups().is_empty(), "still grouped: {animate} {known} {big} {delay}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_group_does_not_follow_a_window_the_system_takes_at_the_drop() {
+        // Dragged by window 1 to the top edge, where the system maximizes it,
+        // or to the side, where it is tiled. Seen first by the last update or
+        // only at the drop.
+        for taken in [Rect::new(0.0, 0.0, 2560.0, 1400.0), Rect::new(1280.0, 0.0, 1280.0, 1400.0)] {
+            for polled in [false, true] {
+                let (mut e, desk, mut t) = just_merged(false);
+                settle(&mut e, &desk, &mut t);
+                desk.to_front(1);
+                e.drag_start(1, desk.rect(1), t);
+                for i in 1..=20 {
+                    t += 0.016;
+                    let r = A.translate(20.0 * i as f64, -5.0 * i as f64);
+                    desk.set(1, r);
+                    let c = e.drag_update(r, Mods::default(), &desk, t);
+                    desk.apply(&c);
+                }
+                let partner = desk.rect(2);
+                desk.set(1, taken);
+                if polled {
+                    t += 0.005;
+                    let c = e.drag_update(taken, Mods::default(), &desk, t);
+                    desk.apply(&c);
+                }
+                t += 0.005;
+                let c = e.drag_end(taken, Point::new(500.0, 0.0), Mods::default(), &desk, t);
+                desk.apply(&c);
+                settle(&mut e, &desk, &mut t);
+                assert!(e.groups().is_empty());
+                assert_eq!(desk.rect(2), partner, "the partner was thrown");
+                assert_eq!(desk.rect(1), taken);
+                assert_in_reach(&desk, 2);
+            }
+        }
+    }
+
+    #[test]
+    fn a_group_put_down_half_off_the_screen_keeps_every_window_in_reach() {
+        let (mut e, desk, mut t) = just_merged(true);
+        settle(&mut e, &desk, &mut t);
+        for to in [
+            Rect::new(2300.0, 100.0, 800.0, 600.0),
+            Rect::new(-700.0, 1350.0, 800.0, 600.0),
+            Rect::new(1900.0, 1390.0, 800.0, 600.0),
+        ] {
+            drag(&mut e, &desk, 1, to, Mods::default(), &mut t);
+            assert_eq!(e.groups().len(), 1);
+            assert_in_reach(&desk, 1);
+            assert_in_reach(&desk, 2);
+        }
+    }
+
+    #[test]
+    fn lost_windows_can_be_brought_back() {
+        let mut e = Engine::new(cfg());
+        let desk = FakeDesk::new(&[(1, A), (2, Rect::new(5000.0, 90.0, 3000.0, 700.0)), (3, Rect::new(300.0, -900.0, 400.0, 300.0))]);
+        let (n, c) = e.bring_back_all(&desk, 0.0);
+        desk.apply(&c);
+        assert_eq!(n, 2);
+        assert_eq!(desk.rect(1), A);
+        assert_eq!(desk.rect(2), Rect::new(0.0, 90.0, 2560.0, 700.0));
+        assert_eq!(desk.rect(3), Rect::new(300.0, 0.0, 400.0, 300.0));
+    }
+
+    #[test]
+    fn clicking_the_seam_breaks_a_pair_where_it_stands() {
+        for animate in [false, true] {
+            let (mut e, desk, mut t) = just_merged(animate);
+            settle(&mut e, &desk, &mut t);
+            let seams = e.seams();
+            assert_eq!(seams.len(), 1);
+            assert_eq!(seams[0].rect, Rect::new(900.0, 100.0, 8.0, 600.0));
+            let c = e.break_seam(&seams[0], &desk, t);
+            desk.apply(&c);
+            assert!(e.groups().is_empty() && e.seams().is_empty());
+            // The break is there to be seen: drops, and liquid drawn out.
+            let scene = last_glass(&c, 0).flatten().expect("no break shown");
+            assert!(scene.shapes.iter().any(|s| matches!(s.kind, ShapeKind::Pane(_))) && scene.links.len() == 1);
+            settle(&mut e, &desk, &mut t);
+            assert_eq!(desk.rect(1), Rect::new(100.0, 100.0, 788.0, 600.0));
+            assert_eq!(desk.rect(2), Rect::new(920.0, 100.0, 288.0, 600.0));
+            assert!(e.loose_sent.is_none() && e.frames.is_empty());
+        }
+    }
+
+    #[test]
+    fn breaking_one_seam_of_three_moves_nothing_else() {
+        let (mut e, desk, mut t) = video_setup();
+        // 1 on the left, 2 above 3 on the right.
+        let before: Vec<Rect> = [1, 2, 3].iter().map(|i| desk.rect(*i)).collect();
+        let seams = e.seams();
+        assert_eq!(seams.len(), 2);
+        let across = *seams.iter().find(|s| s.side == Side::Right).unwrap();
+        let c = e.break_seam(&across, &desk, t);
+        desk.apply(&c);
+        settle(&mut e, &desk, &mut t);
+        // 2 and 3 are still a pair.
+        assert_eq!(e.groups().len(), 1);
+        assert_eq!(e.groups()[0].members(), vec![2, 3]);
+        assert_eq!(desk.rect(2).right(), before[1].right());
+        assert_eq!(desk.rect(2).x, before[1].x + 12.0);
+        assert_eq!(desk.rect(3).bottom(), before[2].bottom());
+        // Break that one too.
+        let c = e.break_seam(&e.seams()[0].clone(), &desk, t);
+        desk.apply(&c);
+        settle(&mut e, &desk, &mut t);
+        assert!(e.groups().is_empty());
+        for (i, was) in [1, 2, 3].iter().zip(before) {
+            let now = desk.rect(*i);
+            assert!(now.max_edge_delta(&was) <= 12.0, "{now:?} was {was:?}");
+        }
+    }
+
+    #[test]
+    fn a_seam_can_be_dragged_and_stops_at_the_smallest_size() {
+        let (mut e, desk, mut t) = just_merged(true);
+        settle(&mut e, &desk, &mut t);
+        let seam = e.seams()[0];
+        e.seam_start(&seam, t);
+        for by in [20.0, 60.0, 900.0, -50.0] {
+            t += 0.016;
+            let c = e.seam_to(by, t);
+            desk.apply(&c);
+        }
+        let c = e.seam_end(t);
+        desk.apply(&c);
+        settle(&mut e, &desk, &mut t);
+        assert_eq!(e.groups().len(), 1);
+        assert_eq!(desk.rect(1), Rect::new(100.0, 100.0, 750.0, 600.0));
+        assert_eq!(desk.rect(2), Rect::new(858.0, 100.0, 350.0, 600.0));
+    }
+
+    /// Hold window 2 with the cursor at `at` for `secs`.
+    fn hold(e: &mut Engine, desk: &FakeDesk, at: Point, secs: f64, t: &mut f64) -> Rect {
+        let r = Rect::new(at.x - 150.0, at.y - 12.0, 300.0, 250.0);
+        *desk.mouse.borrow_mut() = Some(at);
+        desk.set(2, r);
+        let until = *t + secs;
+        while *t < until {
+            *t += 0.016;
+            let c = e.drag_update(r, Mods::default(), desk, *t);
+            desk.apply(&c);
+            let c = e.tick(desk, *t);
+            desk.apply(&c);
+        }
+        r
+    }
+
+    #[test]
+    fn holding_a_window_on_a_maximized_windows_title_bar_merges_them() {
+        for animate in [false, true] {
+            let mut e = Engine::new(EngineConfig { animate, ..EngineConfig::default() });
+            let full = Rect::new(0.0, 0.0, 2560.0, 1400.0);
+            let desk = FakeDesk::new(&[(2, full), (1, full)]);
+            desk.maximized.borrow_mut().push(1);
+            let mut t = 0.0;
+            // The window in hand was itself maximized until it was dragged.
+            e.drag_start(2, full, t);
+            let at = Point::new(900.0, 20.0);
+            let r = hold(&mut e, &desk, at, 1.2, &mut t);
+            assert!(e.merge.as_ref().is_some_and(|m| m.armed()));
+            let scene = e.loose_sent.clone().expect("no glass").0;
+            assert!(scene.shapes.iter().any(|s| matches!(s.kind, ShapeKind::Pane(_))));
+            let c = e.drag_end(r, at, Mods::default(), &desk, t);
+            desk.apply(&c);
+            settle(&mut e, &desk, &mut t);
+            assert_eq!(e.groups().len(), 1);
+            assert!(desk.maximized.borrow().is_empty());
+            // Half each, the window that was in hand on the right.
+            assert_eq!(desk.rect(1), Rect::new(6.0, 6.0, 1268.0, 1388.0));
+            assert_eq!(desk.rect(2), Rect::new(1286.0, 6.0, 1268.0, 1388.0));
+            assert!(e.merge.is_none() && e.loose_sent.is_none());
+        }
+    }
+
+    #[test]
+    fn passing_over_a_title_bar_or_touching_the_top_edge_does_not_merge() {
+        let full = Rect::new(0.0, 0.0, 2560.0, 1400.0);
+        for (at, secs) in [
+            (Point::new(900.0, 20.0), 0.2),  // not long enough
+            (Point::new(900.0, 1.0), 2.0),   // the system's own maximize
+            (Point::new(900.0, 400.0), 2.0), // the middle of the window
+        ] {
+            let mut e = Engine::new(cfg());
+            let desk = FakeDesk::new(&[(2, B), (1, full)]);
+            desk.maximized.borrow_mut().push(1);
+            let mut t = 0.0;
+            e.drag_start(2, B, t);
+            let r = hold(&mut e, &desk, at, secs, &mut t);
+            let c = e.drag_end(r, at, Mods::default(), &desk, t);
+            desk.apply(&c);
+            settle(&mut e, &desk, &mut t);
+            assert!(e.groups().is_empty(), "merged at {at:?}");
+            assert_eq!(desk.rect(2), r);
+        }
+    }
+
+    #[test]
+    fn a_title_bar_merge_can_be_backed_out_of_or_held_off_with_shift() {
+        let full = Rect::new(0.0, 0.0, 2560.0, 1400.0);
+        let desk = FakeDesk::new(&[(2, B), (1, full)]);
+        desk.maximized.borrow_mut().push(1);
+        let mut e = Engine::new(cfg());
+        let mut t = 0.0;
+        e.drag_start(2, B, t);
+        hold(&mut e, &desk, Point::new(900.0, 20.0), 1.0, &mut t);
+        let away = Point::new(900.0, 500.0);
+        let r = hold(&mut e, &desk, away, 0.1, &mut t);
+        let c = e.drag_end(r, away, Mods::default(), &desk, t);
+        desk.apply(&c);
+        settle(&mut e, &desk, &mut t);
+        assert!(e.groups().is_empty());
+        e.drag_start(2, r, t);
+        let r = hold(&mut e, &desk, Point::new(900.0, 20.0), 1.0, &mut t);
+        let shift = Mods { bypass: true, ..Mods::default() };
+        let c = e.drag_end(r, Point::new(900.0, 20.0), shift, &desk, t);
+        desk.apply(&c);
+        settle(&mut e, &desk, &mut t);
+        assert!(e.groups().is_empty());
+    }
+
+    #[test]
+    fn dropping_on_a_grouped_windows_title_bar_splits_its_place() {
+        let (mut e, desk, mut t) = video_setup();
+        assert_eq!(e.groups()[0].len(), 3);
+        desk.wins.borrow_mut().insert(0, WindowInfo { id: 9, rect: B });
+        e.drag_start(9, B, t);
+        let at = Point::new(300.0, 115.0);
+        let r = Rect::new(200.0, 105.0, 300.0, 250.0);
+        *desk.mouse.borrow_mut() = Some(at);
+        desk.set(9, r);
+        for _ in 0..60 {
+            t += 0.016;
+            e.drag_update(r, Mods::default(), &desk, t);
+        }
+        let c = e.drag_end(r, at, Mods::default(), &desk, t);
+        desk.apply(&c);
+        settle(&mut e, &desk, &mut t);
+        assert_eq!(e.groups()[0].len(), 4);
+        assert_eq!(desk.rect(1), Rect::new(100.0, 100.0, 396.0, 600.0));
+        assert_eq!(desk.rect(9), Rect::new(504.0, 100.0, 396.0, 600.0));
     }
 
     #[test]
@@ -2232,6 +3213,6 @@ pub(crate) mod tests {
         let c = e.window_gone(2, t);
         assert!(e.groups().is_empty());
         assert_eq!(last_glass(&c, gid), Some(None));
-        assert!(!e.wants_ticks());
+        settle(&mut e, &desk, &mut t);
     }
 }

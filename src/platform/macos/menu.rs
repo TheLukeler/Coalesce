@@ -16,6 +16,7 @@ pub const ID_GROUP_MIN: u32 = 13;
 pub const ID_GROUP_RAISE: u32 = 14;
 pub const ID_FRAME: u32 = 15;
 pub const ID_UNGROUP: u32 = 20;
+pub const ID_RESCUE: u32 = 21;
 pub const ID_LOGIN: u32 = 30;
 pub const ID_UPDATE: u32 = 31;
 pub const ID_LOG: u32 = 32;
@@ -133,6 +134,7 @@ impl Menu {
         }
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         menu.addItem(&item(mtm, "Ungroup All Windows", ID_UNGROUP, &target));
+        menu.addItem(&item(mtm, "Bring Lost Windows Back", ID_RESCUE, &target));
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         let login = item(mtm, "Open at Login", ID_LOGIN, &target);
         menu.addItem(&login);

@@ -11,6 +11,18 @@ pub const BUNDLE_ID: &str = "com.thelukeler.coalesce";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const REPO: &str = "TheLukeler/Coalesce";
 
+/// The parts of Windows' Snap that Coalesce takes over, as the user had them.
+/// No number means the setting was not there, which Windows takes as on.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SnapBefore {
+    /// Windows dragged to an edge or a corner are tiled or maximized.
+    pub docking: bool,
+    /// Layouts over the maximize button.
+    pub flyout: Option<u32>,
+    /// Layouts at the top of the screen.
+    pub bar: Option<u32>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -33,6 +45,11 @@ pub struct Settings {
     /// None until the first run, which switches it on without asking. After
     /// that it records what the switch in the menu was last set to.
     pub launch_at_login: Option<bool>,
+    /// Windows only: stand in for the system's own Snap while running.
+    pub replace_snap: bool,
+    /// Windows only: how Snap was set before we switched it off, for as long
+    /// as it is ours to put back.
+    pub snap_before: Option<SnapBefore>,
     /// Check for a new version every time the app opens.
     pub auto_update: bool,
 }
@@ -49,6 +66,8 @@ impl Default for Settings {
             gap: 12.0,
             snap_distance: 40.0,
             launch_at_login: None,
+            replace_snap: true,
+            snap_before: None,
             auto_update: true,
         }
     }

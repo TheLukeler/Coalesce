@@ -54,25 +54,25 @@ pub struct Stack {
 }
 
 impl Stack {
-    fn position(&self, id: u32) -> Option<usize> {
+    pub fn position(&self, id: u32) -> Option<usize> {
         self.ids.iter().position(|(w, _)| *w == id)
     }
 
     /// The frontmost of these windows that is on screen.
-    fn highest(&self, of: &[u32]) -> Option<u32> {
+    pub fn highest(&self, of: &[u32]) -> Option<u32> {
         self.ids.iter().map(|(w, _)| *w).find(|w| of.contains(w))
     }
 
     /// Is `glass` in front of `window` with nothing but our own windows
     /// between the two?
-    fn directly_above(&self, glass: u32, window: u32) -> bool {
+    pub fn directly_above(&self, glass: u32, window: u32) -> bool {
         let (Some(g), Some(w)) = (self.position(glass), self.position(window)) else { return false };
         g < w && self.ids[g + 1..w].iter().all(|(_, pid)| *pid == self.own_pid)
     }
 
     /// Is `glass` behind `window` with nothing but our own windows between
     /// the two?
-    fn directly_below(&self, glass: u32, window: u32) -> bool {
+    pub fn directly_below(&self, glass: u32, window: u32) -> bool {
         let (Some(g), Some(w)) = (self.position(glass), self.position(window)) else { return false };
         w < g && self.ids[w + 1..g].iter().all(|(_, pid)| *pid == self.own_pid)
     }

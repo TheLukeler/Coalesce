@@ -15,7 +15,7 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegGetValueW, RegSetValueExW, HKEY,
     HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
-    RRF_RT_REG_SZ,
+    RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
 };
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
@@ -118,6 +118,38 @@ fn get_string(root: HKEY, path: &str, name: &str) -> Option<String> {
         let chars = (len as usize / 2).min(buf.len());
         let text = String::from_utf16_lossy(&buf[..chars]);
         Some(text.trim_end_matches('\0').to_string())
+    }
+}
+
+const ADVANCED_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced";
+
+/// One of the switches behind the desktop pages of Windows' Settings app.
+pub fn advanced_setting(name: &str) -> Option<u32> {
+    let mut value = 0u32;
+    let mut len = 4u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            &HSTRING::from(ADVANCED_KEY),
+            &HSTRING::from(name),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut value as *mut u32 as *mut core::ffi::c_void),
+            Some(&mut len),
+        )
+    };
+    status.is_ok().then_some(value)
+}
+
+/// Set one of those switches, or take it away again.
+pub fn set_advanced_setting(name: &str, value: Option<u32>) {
+    match value {
+        Some(v) => {
+            if !set_dword(HKEY_CURRENT_USER, ADVANCED_KEY, name, v) {
+                crate::log!("could not change the Windows setting {name}");
+            }
+        }
+        None => delete_value(HKEY_CURRENT_USER, ADVANCED_KEY, name),
     }
 }
 
@@ -360,6 +392,10 @@ pub fn apply_update(staged: &Staged) -> std::io::Result<()> {
 
 pub fn uninstall() {
     stop_running_copy();
+    // A copy that was not running, or was cut off, may have left this to us.
+    if let Some(before) = crate::config::Settings::load().snap_before {
+        super::snap::resume(&before);
+    }
     set_autostart(false);
     unsafe {
         let _ = RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(UNINSTALL_KEY));

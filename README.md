@@ -68,7 +68,10 @@ and drag Coalesce from Applications to the Trash.
 | Drag a window against the side of another | It snaps on and takes that side's height (or width) |
 | Drag a window above or below one that is already in a group | That spot splits in two |
 | Drag a wide window along a whole side of a group | It runs the full length of that side |
-| Drag the edge between two grouped windows | Both sides resize together |
+| Hold a window over the title bar of another, full size or not | Glass runs along the bar, then pours over the right half. Let go and the two share the space side by side, the one you dragged on the right |
+| Drag the seam between two grouped windows | Both sides resize together |
+| Click the seam | The liquid snaps and the two come apart |
+| Maximize a grouped window or send it full screen | It leaves the group for good. The others stay where they are |
 | Drag any window in a group | The whole group moves |
 | Hold **Alt** (Windows) or **Option** (Mac) and drag a window in a group | That one window pulls away, still held by the liquid. Let go and it springs back; pull further and it tears free. It will not rejoin that group until you have let go of it |
 | Hold **Shift** while dragging | No snapping this time |
@@ -89,8 +92,19 @@ what is behind it.
 
 The menu (menu bar on Mac, tray icon on Windows) has switches for snapping,
 the glass, keeping a frame round groups, animation, minimizing together and
-coming forward together, plus **Ungroup all windows**, start at login, and
-the log file.
+coming forward together, plus **Ungroup all windows**, **Bring lost windows
+back** (for any window that has ended up where the mouse cannot reach it),
+start at login, and the log file.
+
+### In place of Windows Snap
+
+While Coalesce runs on Windows it stands in for parts of Windows' own Snap:
+tiling a window dragged to an edge or a corner, maximizing one dragged to the
+top, and the layouts offered over the maximize button and at the top of the
+screen. **Replace Windows Snap** in the menu turns that off. Everything is put
+back as it was when Coalesce quits or is removed. The Windows key with an
+arrow still tiles windows. Windows may only notice the change to the layouts
+over the maximize button after you next sign in.
 
 ## Updates
 

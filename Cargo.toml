@@ -1,6 +1,6 @@
 [package]
 name = "coalesce"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Magnetic window snapping: drag windows together and they fit themselves into a group."
 repository = "https://github.com/TheLukeler/Coalesce"

@@ -24,7 +24,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, LoadCursorW,
     PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, SetForegroundWindow, SetTimer,
     SetWindowPos, ShowWindow, TranslateMessage, HWND_TOPMOST, IDC_ARROW, MSG, PM_REMOVE,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_MINIMIZE, SW_RESTORE, WINDOW_EX_STYLE, WM_CLOSE,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, WINDOW_EX_STYLE, WM_CLOSE,
     WM_DESTROY, WM_TIMER, WNDCLASSEXW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
@@ -191,8 +191,56 @@ fn settle(engine: &mut Engine, clock: &Clock, glass: &mut Glass) {
     glass.restack();
 }
 
-/// Pretend the user dragged `hwnd` from where it is to `to`.
+/// Pretend the user dragged `hwnd` from where it is to `to`, and wait for
+/// everything to come to rest.
 fn drag(engine: &mut Engine, clock: &Clock, glass: &mut Glass, hwnd: HWND, to: Rect, mods: Mods) {
+    drag_only(engine, clock, glass, hwnd, to, mods);
+    settle(engine, clock, glass);
+}
+
+/// Could the user get hold of this window with the mouse?
+fn in_reach(hwnd: HWND, work: &Rect) -> bool {
+    let r = rect_of(hwnd);
+    r.x < work.right() - 40.0 && r.right() > work.x + 40.0 && r.y >= work.y - 12.0 && r.y < work.bottom() - 20.0
+}
+
+/// Press the mouse at `from`, take it to `to`, hold it there and let go,
+/// standing in for the app's message loop meanwhile.
+fn mouse_drag(from: Point, to: Point, hold: u64) {
+    let driver = std::thread::spawn(move || {
+        let sleep = |ms| std::thread::sleep(Duration::from_millis(ms));
+        mouse(MOUSE_EVENT_FLAGS(0), Some(from));
+        sleep(250);
+        mouse(MOUSEEVENTF_LEFTDOWN, None);
+        sleep(120);
+        if from != to {
+            for i in 1..=24 {
+                let t = i as f64 / 24.0;
+                mouse(MOUSE_EVENT_FLAGS(0), Some(Point::new(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t)));
+                sleep(30);
+            }
+        }
+        sleep(hold);
+        mouse(MOUSEEVENTF_LEFTUP, None);
+    });
+    while !driver.is_finished() {
+        pump(20);
+    }
+    let _ = driver.join();
+    pump(1600);
+}
+
+/// The middle of the only seam in the running app, and how many strips are
+/// out over seams.
+fn seam_now() -> Option<(Point, usize)> {
+    with_app(|app| app.engine.seams().first().map(|s| (s.rect.center(), app.seams.showing()))).flatten()
+}
+
+fn group_count() -> usize {
+    with_app(|app| app.engine.groups().len()).unwrap_or(0)
+}
+
+fn drag_only(engine: &mut Engine, clock: &Clock, glass: &mut Glass, hwnd: HWND, to: Rect, mods: Mods) {
     let from = rect_of(hwnd);
     engine.drag_start(id_of(hwnd), from, clock.now());
     for i in 1..=8 {
@@ -206,7 +254,6 @@ fn drag(engine: &mut Engine, clock: &Clock, glass: &mut Glass, hwnd: HWND, to: R
     let cursor = Point::new(end.x + end.w / 2.0, end.y + 10.0);
     let cmds = engine.drag_end(end, cursor, mods, &WinDesk::new(), clock.now());
     apply(cmds, glass);
-    settle(engine, clock, glass);
 }
 
 /// Is the glass of this layer on screen, covering what it should, and
@@ -255,6 +302,19 @@ fn full_window_drag() -> bool {
         );
     }
     full.as_bool()
+}
+
+/// Does a maximized window come loose when dragged by its title bar?
+fn drags_from_maximized() -> bool {
+    use windows::core::BOOL;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SystemParametersInfoW, SPI_GETDRAGFROMMAXIMIZE, SPI_GETWINARRANGING, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    };
+    [SPI_GETDRAGFROMMAXIMIZE, SPI_GETWINARRANGING].into_iter().all(|action| {
+        let mut on = BOOL(0);
+        let out = Some(&mut on as *mut BOOL as *mut core::ffi::c_void);
+        unsafe { SystemParametersInfoW(action, 0, out, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)) }.is_ok() && on.as_bool()
+    })
 }
 
 fn set_full_window_drag(on: bool) {
@@ -464,7 +524,61 @@ pub fn run(report_path: Option<PathBuf>) -> i32 {
     drag(&mut engine, &clock, &mut glass, b, from.translate(260.0 * scale, 120.0 * scale), pull);
     r.check("a window pulled far out tears free", engine.groups().is_empty(), format!("{} groups", engine.groups().len()));
     r.check("and the frame goes with the group", glass.covers(gid).is_none(), "");
+
+    // 8b. Merge, and fill the screen with one of the two straight away. They
+    //     part, and the other stays where it can be reached.
+    place(a, &a_home);
+    place(b, &b_home);
+    pump(400);
+    drag_only(&mut engine, &clock, &mut glass, b, Rect::new(a_home.right() + 12.0, b_home.y, b_home.w, b_home.h), none);
+    let joined = engine.groups().len() == 1;
+    unsafe {
+        let _ = ShowWindow(a, SW_MAXIMIZE);
+    }
+    settle(&mut engine, &clock, &mut glass);
+    for _ in 0..8 {
+        pump(250);
+        let cmds = engine.validate(&WinDesk::new(), clock.now());
+        apply(cmds, &mut glass);
+        settle(&mut engine, &clock, &mut glass);
+    }
+    let text = format!("joined: {joined}, {} groups, A {:?}, B {:?}", engine.groups().len(), rect_of(a), rect_of(b));
+    r.check("maximizing a merged window parts the two", joined && engine.groups().is_empty() && wm::is_maximized(a), text.clone());
+    r.check("and leaves the other within reach", in_reach(b, &work), text);
+
+    // 8c. Hold B over the title bar of the maximized A, and let go.
+    let bar = Point::new(work.x + work.w * 0.5, work.y + 20.0 * scale);
+    let over = Rect::new(bar.x - 120.0, bar.y - 14.0, 240.0, 200.0);
+    mouse(MOUSE_EVENT_FLAGS(0), Some(bar));
+    pump(200);
+    let aimed = (wm::cursor().x - bar.x).abs() < 4.0 && (wm::cursor().y - bar.y).abs() < 4.0;
+    engine.drag_start(id_of(b), rect_of(b), clock.now());
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_millis(1500) {
+        wm::set_frame(b, &over);
+        pump(30);
+        let cmds = engine.drag_update(rect_of(b), none, &WinDesk::new(), clock.now());
+        apply(cmds, &mut glass);
+    }
+    glass.restack();
+    r.judge(aimed, "glass pours over a maximized window while another is held on its title bar", glass.covers(0) == Some(true), format!("{:?}", glass.covers(0)));
+    let cmds = engine.drag_end(rect_of(b), bar, none, &WinDesk::new(), clock.now());
+    apply(cmds, &mut glass);
+    settle(&mut engine, &clock, &mut glass);
+    let (ok, text) = layout_matches(&engine);
+    let (ra, rb) = (rect_of(a), rect_of(b));
+    let halves = (ra.w - rb.w).abs() <= 3.0 && rb.x > ra.right() && ra.w + rb.w > work.w * 0.9 && ra.h > work.h * 0.9;
+    r.judge(aimed, "letting go puts them side by side, the dragged one on the right", engine.groups().len() == 1 && ok && halves, format!("A {ra:?} B {rb:?}{text}"));
+    let cmds = engine.ungroup_all(clock.now());
+    apply(cmds, &mut glass);
     drop(glass);
+    for h in [a, b] {
+        if wm::is_maximized(h) {
+            unsafe {
+                let _ = ShowWindow(h, SW_RESTORE);
+            }
+        }
+    }
 
     // 9. The whole app, driven by real mouse input. This is the only step
     //    that exercises the system event hooks. Some build machines have no
@@ -546,6 +660,50 @@ pub fn run(report_path: Option<PathBuf>) -> i32 {
                     noticed = Some(started.elapsed());
                 }
             }
+
+            // Put them together again, take hold of the seam and drag it,
+            // then click it. And while the app runs, Windows' own Snap is off.
+            let snap_was = (super::snap::docks(), super::snap::current());
+            with_app(|app| app.sync_snap());
+            let snap_now = (super::snap::docks(), super::snap::current());
+            place(a, &a_home);
+            place(b, &b_home);
+            pump(500);
+            unsafe {
+                let _ = SetForegroundWindow(b);
+            }
+            pump(200);
+            mouse_drag(grab, drop_at, 350);
+            let rejoined = group_count() == 1;
+            let wide = rect_of(a).w;
+            let mut seam_notes = Vec::new();
+            if let Some((at, strips)) = seam_now() {
+                seam_notes.push(format!("{strips} strips, {}", describe_mouse(at, b)));
+                mouse_drag(at, Point::new(at.x + 60.0, at.y), 150);
+            }
+            let (dragged_to, still) = (rect_of(a).w, group_count() == 1);
+            if let Some((at, strips)) = seam_now() {
+                seam_notes.push(format!("{strips} strips, at {at:?}"));
+                mouse_drag(at, at, 60);
+            }
+            let (broke, apart) = (group_count() == 0, rect_of(b).x - rect_of(a).right());
+            // The same with both windows filling the screen: drag B off by its
+            // title bar, hold it over A's, let go.
+            let loose = drags_from_maximized();
+            for h in [a, b] {
+                unsafe {
+                    let _ = ShowWindow(h, SW_MAXIMIZE);
+                }
+                pump(300);
+            }
+            unsafe {
+                let _ = SetForegroundWindow(b);
+            }
+            pump(300);
+            let both = wm::is_maximized(a) && wm::is_maximized(b);
+            let middle = work.x + work.w * 0.5;
+            mouse_drag(Point::new(middle - 90.0, work.y + 12.0 * scale), Point::new(middle + 60.0, work.y + 24.0 * scale), 1100);
+            let full_merge = (group_count() == 1, rect_of(a), rect_of(b));
             unsafe {
                 let _ = PostMessageW(Some(main), WM_CLOSE, WPARAM(0), LPARAM(0));
             }
@@ -554,6 +712,22 @@ pub fn run(report_path: Option<PathBuf>) -> i32 {
                 set_full_window_drag(false);
             }
             stop_app();
+            r.note(format!("seam test: {}", seam_notes.join("; ")));
+            r.judge(rejoined, "dragging the seam with the mouse resizes both windows", still && (dragged_to - wide - 60.0).abs() <= 4.0, format!("A went from {wide} to {dragged_to} wide, still grouped: {still}"));
+            r.judge(rejoined, "clicking the seam breaks the two apart", broke && apart > gap + 4.0, format!("broke: {broke}, now {apart} apart"));
+            let (one, ra, rb) = full_merge;
+            let halves = (ra.w - rb.w).abs() <= 3.0 && rb.x > ra.right() && ra.w + rb.w > work.w * 0.9;
+            r.judge(
+                rejoined && loose && both,
+                "a full-size window dragged onto another full-size window's title bar merges with it",
+                one && halves,
+                format!("both maximized: {both}, grouped: {one}, A {ra:?} B {rb:?}"),
+            );
+            let off = !snap_now.0 && snap_now.1.flyout == Some(0) && snap_now.1.bar == Some(0);
+            r.check("Windows Snap is off while the app runs", off, format!("before {snap_was:?}, during {snap_now:?}"));
+            r.check("windows can still be dragged out of the maximized state", loose || !snap_was.0, "");
+            let after = (super::snap::docks(), super::snap::current());
+            r.check("Windows Snap is as it was once the app has gone", after == snap_was, format!("{after:?}"));
             let moved = !before.approx_eq(&b_home, 4.0);
             r.soft("real mouse input moved window B", moved, format!("B was at {before:?}"));
             match outcome {

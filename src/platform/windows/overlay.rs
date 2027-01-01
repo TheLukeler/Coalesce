@@ -412,6 +412,11 @@ impl Glass {
         self.layers.values().all(|o| o.scene.is_none())
     }
 
+    /// The window a layer is drawn on, while it is showing.
+    pub fn window_of(&self, layer: u32) -> Option<HWND> {
+        self.layers.get(&layer).filter(|o| o.visible).map(|o| o.hwnd)
+    }
+
     /// For the self-test: is this layer on screen, and is it directly above
     /// `hwnd` in the stacking order?
     pub fn directly_above(&self, layer: u32, hwnd: HWND) -> Option<bool> {

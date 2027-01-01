@@ -23,6 +23,10 @@ pub enum ShapeKind {
     Held,
     /// Where a window is about to land: a faint sheet with a fine edge.
     Ghost,
+    /// Not a window at all but a free piece of glass, drawn over whatever is
+    /// beneath the picture. Its corners are this round, in desktop units, or
+    /// as round as they can be if that is more than fits.
+    Pane(u16),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -185,6 +189,10 @@ struct Sdf {
     kind: ShapeKind,
     strength: f32,
     band: f32,
+    /// Joins what came before it edge to edge instead of running into it.
+    /// True of the free pieces at the head of a picture, which are parts of
+    /// one sheet.
+    flush: bool,
 }
 
 impl Sdf {
@@ -348,9 +356,10 @@ impl<'a> Evaluator<'a> {
                     c.held = c.held.min(d);
                 }
                 ShapeKind::Solid => c.hard = c.hard.min(d),
+                ShapeKind::Pane(_) => {}
             }
             let e = d - s.band;
-            c.field = if first { e } else { smin(c.field, e, self.k0) };
+            c.field = if first { e } else { smin(c.field, e, if s.flush { 0.0 } else { self.k0 }) };
             first = false;
         }
 
@@ -516,7 +525,8 @@ impl Plan {
             .shapes
             .iter()
             .take(MAX_SHAPES)
-            .map(|sh| {
+            .enumerate()
+            .map(|(i, sh)| {
                 let ok = sh.rect.w > 0.0 && sh.rect.h > 0.0;
                 let hx = (sh.rect.w.max(0.0) / 2.0) as f32;
                 let hy = (sh.rect.h.max(0.0) / 2.0) as f32;
@@ -525,10 +535,15 @@ impl Plan {
                     cy: (sh.rect.y - b.y) as f32 + hy,
                     hx,
                     hy,
-                    r: (scene.radius as f32).min(hx).min(hy).max(0.0),
+                    r: match sh.kind {
+                        ShapeKind::Pane(round) => round as f32,
+                        _ => scene.radius as f32,
+                    }
+                    .min(hx).min(hy).max(0.0),
                     kind: sh.kind,
                     strength: sh.strength.clamp(0.0, 1.0) as f32,
                     band: sh.band.max(0.0) as f32,
+                    flush: scene.shapes[..=i].iter().all(|p| matches!(p.kind, ShapeKind::Pane(_))),
                 }
             })
             .collect();
@@ -877,9 +892,11 @@ impl Ctx<'_> {
                 }
                 continue;
             }
-            for i in 0..N {
-                second[i] = second[i].min(hard[i].max(d[i]));
-                hard[i] = hard[i].min(d[i]);
+            if !matches!(s.kind, ShapeKind::Pane(_)) {
+                for i in 0..N {
+                    second[i] = second[i].min(hard[i].max(d[i]));
+                    hard[i] = hard[i].min(d[i]);
+                }
             }
             if s.kind == ShapeKind::Held {
                 for i in 0..N {
@@ -893,8 +910,9 @@ impl Ctx<'_> {
                 *field = *d;
                 first = false;
             } else {
+                let k = if s.flush { 0.0 } else { ev.k0 };
                 for i in 0..N {
-                    field[i] = smin(field[i], d[i], ev.k0);
+                    field[i] = smin(field[i], d[i], k);
                 }
             }
         }

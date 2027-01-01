@@ -172,6 +172,11 @@ impl AxWindow {
         unsafe { bool_value(self.element, "AXFullScreen") == Some(true) }
     }
 
+    /// For the self-test.
+    pub fn set_fullscreen(&self, on: bool) {
+        unsafe { set_bool(self.element, "AXFullScreen", on) };
+    }
+
     pub fn is_minimized(&self) -> bool {
         unsafe { bool_value(self.element, "AXMinimized") == Some(true) }
     }

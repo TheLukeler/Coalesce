@@ -363,6 +363,89 @@ impl Group {
         out
     }
 
+    /// Every seam between neighbours: a window on its left or upper side, the
+    /// side of that window it runs along, and the strip itself.
+    pub fn seams(&self) -> Vec<(WinId, Side, Rect)> {
+        fn end_leaf(node: &Node, axis: Axis) -> WinId {
+            match node {
+                Node::Leaf(l) => l.id,
+                Node::Split(s) => {
+                    let i = if s.axis == axis { s.children.len() - 1 } else { 0 };
+                    end_leaf(&s.children[i], axis)
+                }
+            }
+        }
+        fn walk(node: &Node, rect: Rect, gap: f64, out: &mut Vec<(WinId, Side, Rect)>) {
+            let Node::Split(s) = node else { return };
+            let mut pos = rect.start(s.axis);
+            for (i, (child, &size)) in s.children.iter().zip(&s.sizes).enumerate() {
+                walk(child, rect.with_span(s.axis, pos, size), gap, out);
+                pos += size;
+                if i + 1 < s.children.len() {
+                    out.push((end_leaf(child, s.axis), s.axis.end_side(), rect.with_span(s.axis, pos, gap)));
+                }
+                pos += gap;
+            }
+        }
+        let mut out = Vec::new();
+        walk(&self.root, self.rect, self.gap, &mut out);
+        out
+    }
+
+    /// Cut the group along the seam on `side` of `id`. Nothing changes place:
+    /// what comes back is the pieces that are left, each a single window or a
+    /// smaller arrangement that still fills a rectangle. The two pieces that
+    /// met at the cut each step back from it by `recoil`.
+    pub fn sever(&self, id: WinId, side: Side, recoil: f64) -> Option<Vec<(Node, Rect)>> {
+        fn run(s: &Split, at: std::ops::Range<usize>, rect: Rect, gap: f64, out: &mut Vec<(Node, Rect)>) {
+            if at.is_empty() {
+                return;
+            }
+            let before: f64 = s.sizes[..at.start].iter().map(|v| v + gap).sum();
+            let size = s.sizes[at.clone()].iter().sum::<f64>() + gaps(at.len(), gap);
+            let rect = rect.with_span(s.axis, rect.start(s.axis) + before, size);
+            let node = if at.len() == 1 {
+                s.children[at.start].clone()
+            } else {
+                Node::Split(Split {
+                    axis: s.axis,
+                    children: s.children[at.clone()].to_vec(),
+                    sizes: s.sizes[at].to_vec(),
+                })
+            };
+            out.push((node, rect));
+        }
+        let path = self.path_to(id)?;
+        let axis = side.axis();
+        let depth = (0..path.len()).rev().find(|&d| match node_at(&self.root, &path[..d]) {
+            Node::Split(s) => s.axis == axis && if side.is_start() { path[d] > 0 } else { path[d] + 1 < s.children.len() },
+            Node::Leaf(_) => false,
+        })?;
+        let mut out = Vec::new();
+        let mut node = &self.root;
+        let mut rect = self.rect;
+        for &k in &path[..depth] {
+            let Node::Split(s) = node else { return None };
+            run(s, 0..k, rect, self.gap, &mut out);
+            run(s, k + 1..s.children.len(), rect, self.gap, &mut out);
+            let before: f64 = s.sizes[..k].iter().map(|v| v + self.gap).sum();
+            rect = rect.with_span(s.axis, rect.start(s.axis) + before, s.sizes[k]);
+            node = &s.children[k];
+        }
+        let Node::Split(s) = node else { return None };
+        let cut = if side.is_start() { path[depth] } else { path[depth] + 1 };
+        let first = out.len();
+        run(s, 0..cut, rect, self.gap, &mut out);
+        run(s, cut..s.children.len(), rect, self.gap, &mut out);
+        for (i, (node, r)) in out[first..].iter_mut().enumerate() {
+            let back = recoil.min(0.1 * r.extent(axis)).max(0.0);
+            let start = r.start(axis) + if i == 1 { back } else { 0.0 };
+            *r = r.with_span(axis, start, r.extent(axis) - back);
+            set_extent(node, axis, r.extent(axis), self.gap, Mode::Proportional);
+        }
+        Some(out)
+    }
+
     pub fn translate(&mut self, dx: f64, dy: f64) {
         self.rect = self.rect.translate(dx, dy);
     }

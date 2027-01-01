@@ -266,6 +266,10 @@ impl Desktop for MacDesk<'_> {
         self.ax.can_manage(id as u32)
     }
 
+    fn cursor(&self) -> Option<Point> {
+        Some(cursor(self.screens))
+    }
+
     fn work_area(&self, near: &Rect) -> Rect {
         self.screens.nearest(near).map(|s| s.visible).unwrap_or_else(|| self.screens.bounds())
     }

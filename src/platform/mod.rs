@@ -32,7 +32,10 @@ pub fn help_text(detach_key: &str, bypass_key: &str) -> String {
     format!(
         "Drag a window up against another one and let go: it snaps on and resizes to fit.\n\n\
          • Drop a window above or below one that is already in a group to split that spot in two.\n\
-         • Drag the edge between two grouped windows and both resize together.\n\
+         • Drag the seam between two grouped windows and both resize together.\n\
+         • Click the seam to break them apart.\n\
+         • Hold a window over the title bar of another, full screen or not, until the glass pours \
+           down, and let go: they share the space side by side.\n\
          • Drag any window in a group to move the whole group.\n\
          • Hold {detach_key} and drag a window to pull it out of its group. A short tug springs \
            back; pull further and it tears free.\n\
